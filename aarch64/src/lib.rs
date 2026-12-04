@@ -228,6 +228,14 @@ impl PayloadType {
     }
 }
 
+// OTG: where RAM starts: where the hypervisor puts it, if it decides (see
+// `Hypervisor::guest_ram_base`), and at AARCH64_PHYS_MEM_START otherwise.
+fn phys_mem_start(hypervisor: &(impl Hypervisor + ?Sized)) -> u64 {
+    hypervisor
+        .guest_ram_base()
+        .map_or(AARCH64_PHYS_MEM_START, |base| base.offset())
+}
+
 // When static swiotlb allocation is required, returns the address it should be allocated at.
 // Otherwise, returns None.
 fn get_swiotlb_addr(
@@ -369,12 +377,16 @@ fn load_kernel(
     guest_mem: &GuestMemory,
     kernel_start: GuestAddress,
     mut kernel_image: &mut File,
+    // OTG: where RAM starts, which an ELF kernel's physical addresses are
+    // relative to.
+    phys_mem_start: u64,
 ) -> Result<LoadedKernel> {
     if let Ok(elf_kernel) = kernel_loader::load_elf(
         guest_mem,
         kernel_start,
         &mut kernel_image,
-        AARCH64_PHYS_MEM_START,
+        // OTG: was AARCH64_PHYS_MEM_START.
+        phys_mem_start,
     ) {
         return Ok(elf_kernel);
     }
@@ -476,9 +488,11 @@ impl arch::LinuxArch for AArch64 {
         hypervisor: &impl Hypervisor,
     ) -> std::result::Result<Vec<(GuestAddress, u64, MemoryRegionOptions)>, Self::Error> {
         let main_memory_size = main_memory_size(components, hypervisor);
+        // OTG: RAM starts where the hypervisor puts it, if it decides.
+        let phys_mem_start = phys_mem_start(hypervisor);
 
         let mut memory_regions = vec![(
-            GuestAddress(AARCH64_PHYS_MEM_START),
+            GuestAddress(phys_mem_start),
             main_memory_size,
             MemoryRegionOptions::new().align(get_block_size()),
         )];
@@ -558,6 +572,8 @@ impl arch::LinuxArch for AArch64 {
         let mem = vm.get_memory().clone();
 
         let main_memory_size = main_memory_size(&components, vm.get_hypervisor());
+        // OTG: RAM starts where the hypervisor puts it, if it decides.
+        let phys_mem_start = phys_mem_start(vm.get_hypervisor());
 
         // Load pvmfw early because it tells the hypervisor this is a pVM which affects
         // the behavior of calls like Hypervisor::check_capability
@@ -585,11 +601,12 @@ impl arch::LinuxArch for AArch64 {
         } else {
             FdtPosition::End
         });
+        // OTG: from where RAM starts (phys_mem_start), here and below.
         let payload_address = match fdt_position {
             // If FDT is at the start RAM, the payload needs to go somewhere after it.
-            FdtPosition::Start => GuestAddress(AARCH64_PHYS_MEM_START + AARCH64_FDT_MAX_SIZE),
+            FdtPosition::Start => GuestAddress(phys_mem_start + AARCH64_FDT_MAX_SIZE),
             // Otherwise, put the payload at the start of RAM.
-            FdtPosition::End | FdtPosition::AfterPayload => GuestAddress(AARCH64_PHYS_MEM_START),
+            FdtPosition::End | FdtPosition::AfterPayload => GuestAddress(phys_mem_start),
         };
 
         // separate out image loading from other setup to get a specific error for
@@ -611,7 +628,9 @@ impl arch::LinuxArch for AArch64 {
                 )
             }
             VmImage::Kernel(ref mut kernel_image) => {
-                let loaded_kernel = load_kernel(&mem, payload_address, kernel_image)?;
+                // OTG: an ELF kernel's addresses are relative to where RAM starts.
+                let loaded_kernel =
+                    load_kernel(&mem, payload_address, kernel_image, phys_mem_start)?;
                 let kernel_end = loaded_kernel.address_range.end;
                 let mut payload_end = GuestAddress(kernel_end);
                 initrd = match components.initrd_image {
@@ -619,8 +638,9 @@ impl arch::LinuxArch for AArch64 {
                         let mut initrd_file = initrd_file;
                         let initrd_addr = (kernel_end + 1 + (AARCH64_INITRD_ALIGN - 1))
                             & !(AARCH64_INITRD_ALIGN - 1);
+                        // OTG: from where RAM starts.
                         let initrd_max_size =
-                            main_memory_size.saturating_sub(initrd_addr - AARCH64_PHYS_MEM_START);
+                            main_memory_size.saturating_sub(initrd_addr - phys_mem_start);
                         let initrd_addr = GuestAddress(initrd_addr);
                         let initrd_size =
                             arch::load_image(&mem, &mut initrd_file, initrd_addr, initrd_max_size)
@@ -637,10 +657,11 @@ impl arch::LinuxArch for AArch64 {
             }
         };
 
-        let memory_end = GuestAddress(AARCH64_PHYS_MEM_START + main_memory_size);
+        // OTG: from where RAM starts, here and for the FDT below.
+        let memory_end = GuestAddress(phys_mem_start + main_memory_size);
 
         let fdt_address = match fdt_position {
-            FdtPosition::Start => GuestAddress(AARCH64_PHYS_MEM_START),
+            FdtPosition::Start => GuestAddress(phys_mem_start),
             FdtPosition::End => {
                 let addr = memory_end
                     .checked_sub(AARCH64_FDT_MAX_SIZE)
@@ -1609,6 +1630,39 @@ impl AArch64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // OTG: a hypervisor that places RAM itself (Some) or leaves it (None).
+    struct RamBase(Option<GuestAddress>);
+
+    impl Hypervisor for RamBase {
+        fn try_clone(&self) -> base::Result<Self> {
+            Ok(RamBase(self.0))
+        }
+
+        fn check_capability(&self, _cap: HypervisorCap) -> bool {
+            false
+        }
+
+        fn guest_ram_base(&self) -> Option<GuestAddress> {
+            self.0
+        }
+    }
+
+    // OTG
+    #[test]
+    fn ram_starts_where_the_hypervisor_puts_it() {
+        // Where nebula's memory pool might lie.
+        let ram_base = GuestAddress(0xe600_0000);
+        let hypervisor = RamBase(Some(ram_base));
+        assert_eq!(phys_mem_start(&hypervisor), ram_base.offset());
+    }
+
+    // OTG
+    #[test]
+    fn ram_starts_at_the_default_unless_the_hypervisor_places_it() {
+        let hypervisor = RamBase(None);
+        assert_eq!(phys_mem_start(&hypervisor), AARCH64_PHYS_MEM_START);
+    }
 
     #[test]
     fn vcpu_init_unprotected_kernel() {

@@ -330,15 +330,17 @@ fn create_chosen_node(
 }
 
 fn create_config_node(fdt: &mut Fdt, kernel_region: AddressRange) -> Result<()> {
-    let addr: u32 = kernel_region
-        .start
-        .try_into()
-        .map_err(|_| Error::PropertyValueTooLarge)?;
-    let size: u32 = kernel_region
-        .len()
-        .expect("invalid kernel_region")
-        .try_into()
-        .map_err(|_| Error::PropertyValueTooLarge)?;
+    // OTG: /config's 32-bit cells are for pvmfw, which only runs where the
+    // payload sits below 4 GiB. A hypervisor that places RAM itself (see
+    // Hypervisor::guest_ram_base; nebula's acrn puts it at the host-physical
+    // address of its memory pool) may load the kernel above 4 GiB, where
+    // the node cannot describe it: leave it out rather than fail.
+    let (Ok(addr), Ok(size)) = (
+        u32::try_from(kernel_region.start),
+        u32::try_from(kernel_region.len().expect("invalid kernel_region")),
+    ) else {
+        return Ok(());
+    };
 
     let config_node = fdt.root_mut().subnode_mut("config")?;
     config_node.set_prop("kernel-address", addr)?;
@@ -866,6 +868,35 @@ mod tests {
             psci_compatible(&PsciVersion::new(1, 5).unwrap()),
             vec!["arm,psci-1.0", "arm,psci-0.2"]
         );
+    }
+
+    // OTG
+    #[test]
+    fn config_node_describes_a_kernel_below_4g() {
+        let mut fdt = Fdt::new(&[]);
+        create_config_node(
+            &mut fdt,
+            AddressRange::from_start_and_size(0x8020_0000, 0x10_0000).unwrap(),
+        )
+        .unwrap();
+        let config = fdt.get_node("/config").unwrap();
+        assert_eq!(
+            config.get_prop::<u32>("kernel-address").unwrap(),
+            0x8020_0000
+        );
+        assert_eq!(config.get_prop::<u32>("kernel-size").unwrap(), 0x10_0000);
+    }
+
+    // OTG
+    #[test]
+    fn config_node_is_left_out_for_a_kernel_above_4g() {
+        let mut fdt = Fdt::new(&[]);
+        create_config_node(
+            &mut fdt,
+            AddressRange::from_start_and_size(0x2_3820_0000, 0x10_0000).unwrap(),
+        )
+        .unwrap();
+        assert!(fdt.get_node("/config").is_none());
     }
 
     #[test]

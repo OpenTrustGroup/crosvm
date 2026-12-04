@@ -136,6 +136,14 @@ pub trait Hypervisor: Send {
 
     /// Checks if a particular `HypervisorCap` is available.
     fn check_capability(&self, cap: HypervisorCap) -> bool;
+
+    /// OTG: the guest-physical address the guest's main memory must start
+    /// at, for a hypervisor that fixes it (nebula's acrn maps a VM's
+    /// memory at its host-physical address). `None`, the default, leaves
+    /// the address to the architecture's memory layout.
+    fn guest_ram_base(&self) -> Option<GuestAddress> {
+        None
+    }
 }
 
 /// A wrapper for using a VM and getting/setting its state.
