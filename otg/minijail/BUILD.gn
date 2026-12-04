@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/config/clang/clang.gni")
+import("//build/config/sysroot.gni")
+
+# libminijail.a from minijail at third_party/minijail -- upstream's submodule
+# path, which the NORA-dev manifest fills with minijail at the submodule's
+# commit --
+# for crosvm's minijail-sys crate: the core objects of minijail's Makefile
+# (CORE_OBJECT_FILES) with its default preprocessor flags, built by the
+# toolchain that asks for it -- crosvm links it from the linux_arm64 guest
+# toolchain -- against the real libcap (//third_party/libcap). The two
+# generated tables are made as AOSP's Android.bp makes them (gen_table.py).
+
+_minijail = "//third_party/crosvm/third_party/minijail"
+
+# minijail's C standard (its common.mk). A config, so that it follows the
+# default configs' -std=c11 on the command line and wins.
+config("gnu17") {
+  cflags_c = [ "-std=gnu17" ]
+}
+
+config("libminijail_public") {
+  include_dirs = [ _minijail ]
+}
+
+foreach(_name,
+        [
+          "syscalls",
+          "constants",
+        ]) {
+  action("lib${_name}_gen") {
+    script = "gen_table.py"
+    _out = "$target_gen_dir/lib${_name}.gen.c"
+    inputs = [
+      "$_minijail/gen_${_name}.c",
+      "$_minijail/gen_${_name}.sh",
+      "$_minijail/lib${_name}.h",
+    ]
+    outputs = [ _out ]
+    depfile = "$_out.d"
+    args = [
+      "--cc",
+      "$clang_prefix/clang",
+      "--cflag=--target=$clang_target",
+      "--cflag=--sysroot=" + rebase_path(guest_linux_sysroot, root_build_dir),
+      "--src",
+      rebase_path(_minijail, root_build_dir),
+      "--name",
+      _name,
+      "--output",
+      rebase_path(_out, root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+    ]
+  }
+}
+
+static_library("libminijail") {
+  output_name = "minijail"
+  sources = [
+    "$_minijail/bpf.c",
+    "$_minijail/config_parser.c",
+    "$_minijail/landlock_util.c",
+    "$_minijail/libminijail.c",
+    "$_minijail/signal_handler.c",
+    "$_minijail/syscall_filter.c",
+    "$_minijail/syscall_wrapper.c",
+    "$_minijail/system.c",
+    "$_minijail/util.c",
+    "$target_gen_dir/libconstants.gen.c",
+    "$target_gen_dir/libsyscalls.gen.c",
+  ]
+  include_dirs = [ _minijail ]
+
+  # minijail's Makefile defaults.
+  defines = [
+    "PRELOADPATH=\"/lib/libminijailpreload.so\"",
+    "NEWUIDMAP_PATH=\"/usr/bin/newuidmap\"",
+    "NEWGIDMAP_PATH=\"/usr/bin/newgidmap\"",
+    "DEFAULT_PIVOT_ROOT=\"/var/empty\"",
+    "ALLOW_DEBUG_LOGGING",
+    "BINDMOUNT_ALLOWED_PREFIXES=\"/dev,/sys\"",
+  ]
+  configs += [ ":gnu17" ]
+  public_configs = [ ":libminijail_public" ]
+  deps = [
+    ":libconstants_gen",
+    ":libsyscalls_gen",
+  ]
+  public_deps = [ "//third_party/libcap" ]
+}

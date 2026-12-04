@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/cargo_offline_binary.gni")
+
+# crosvm for an aarch64 Linux guest, built by Cargo with no network access
+# from the crates in //third_party/crosvm-crates/vendor. The output is
+# "$target_out_dir/crosvm", a static binary.
+#
+# Default features are off: nebula needs no GPU, audio, USB, networking or
+# slirp, and each of those pulls C libraries the guest sysroot does not have.
+# Only the default toolchain defines it, so the binary is built once.
+#
+# minijail-sys and the libcap users in base and devices link the real C
+# libraries, built for the guest by GN: libminijail from third_party/minijail
+# (otg/minijail) and libcap from //third_party/libcap. MINIJAIL_DO_NOT_BUILD
+# is minijail-sys's switch for a libminijail its user provides: it then
+# generates its bindings from third_party/minijail's libminijail.h (bindgen,
+# with the libclang of the clang that builds the C libraries) and leaves the
+# link to us, so it neither runs minijail's Makefile nor needs a host
+# pkg-config.
+_guest = "//build/toolchain:linux_arm64"
+_libminijail = "//third_party/crosvm/otg/minijail:libminijail($_guest)"
+_libcap = "//third_party/libcap:libcap($_guest)"
+_libminijail_dir = get_label_info(_libminijail, "target_out_dir")
+_libcap_dir = get_label_info(_libcap, "target_out_dir")
+
+if (current_toolchain == default_toolchain) {
+  cargo_offline_binary("crosvm") {
+    manifest = "Cargo.toml"
+    vendor_dir = "//third_party/crosvm-crates/vendor"
+    cargo_args = [ "--no-default-features" ]
+    deps = [
+      _libcap,
+      _libminijail,
+    ]
+    inputs = [
+      "$_libcap_dir/libcap.a",
+      "$_libminijail_dir/libminijail.a",
+    ]
+
+    # `crosvm version` prints "crosvm 0.1.0-<PKG_VERSION>", which names the
+    # upstream revision this tree carries.
+    cargo_env = [
+      "PKG_VERSION=otg-0e9c99da",
+      "MINIJAIL_DO_NOT_BUILD=1",
+      "MINIJAIL_BINDGEN_TARGET=aarch64-linux-gnu",
+      "LIBCLANG_PATH=" + rebase_path("//buildtools/${host_platform}/clang/lib"),
+      "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu=--sysroot=" +
+          rebase_path(guest_linux_sysroot),
+    ]
+    rustflags = [
+      "-Clink-arg=-L" + rebase_path(_libminijail_dir),
+      "-Clink-arg=-L" + rebase_path(_libcap_dir),
+      "-Clink-arg=-lminijail",
+      "-Clink-arg=-lcap",
+    ]
+  }
+}

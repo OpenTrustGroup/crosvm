@@ -18,3 +18,27 @@ local change is its own commit after it, and each source edit carries an
 `OTG:` comment. `third_party/minijail` is upstream's submodule path; the
 NORA-dev manifest checks out minijail there, at the commit the submodule
 names (a jiri project, as jiri does not fetch submodules).
+
+## Local changes
+
+* crosvm links the real libminijail and libcap, which the guest sysroot
+  (Arm GNU Toolchain glibc 2.36) does not have, built for the guest by GN:
+  `otg/minijail` builds `libminijail.a` from `third_party/minijail` (its
+  Makefile's core objects and defaults; the syscall and constant tables made
+  as AOSP's Android.bp makes them), and `//third_party/libcap` builds
+  `libcap.a`. `BUILD.gn` sets `MINIJAIL_DO_NOT_BUILD`, minijail-sys's switch
+  for a libminijail its user provides, so that minijail-sys generates its
+  bindings with bindgen and the tree's libclang and leaves the link to
+  `BUILD.gn`; it runs no Makefile and needs no host pkg-config. `base` and
+  `devices` call libcap directly.
+
+## Vendored crates
+
+crosvm's crates.io dependencies are not in this repository: the build takes
+them from `//third_party/crosvm-crates/vendor` (open-ddk/crosvm-crates),
+which that repository's `vendor.py` makes from a copy of this `Cargo.lock`
+with cargo-vendor-filterer, limited to the two platforms the build uses. A
+change to `Cargo.lock` lands together with a crosvm-crates change that
+records the new lock and its crates; see that repository's README.
+
+crosvm's own `vendor/` directory is upstream source, not vendored crates.
