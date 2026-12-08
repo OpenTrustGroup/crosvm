@@ -305,6 +305,9 @@ pub enum Error {
     EnableHypercalls(u64, usize, base::Error),
     #[error("failed to enable singlestep execution: {0}")]
     EnableSinglestep(base::Error),
+    // OTG: as riscv64's.
+    #[error("failed to finalize devices: {0}")]
+    FinalizeDevices(base::Error),
     #[error("failed to finalize IRQ chip: {0}")]
     FinalizeIrqChip(base::Error),
     #[error("failed to get HW breakpoint count: {0}")]
@@ -1051,6 +1054,14 @@ impl arch::LinuxArch for AArch64 {
             }
             None => (None, None),
         };
+
+        // OTG: every device is on the buses now, as x86_64 and riscv64 call it
+        // here too. Every other aarch64 irqchip does nothing; nebula's acrn
+        // takes the MMIO ranges to trap (design/acrn-traps-from-bus.md).
+        irq_chip
+            .clone()
+            .finalize_devices(system_allocator, &io_bus, &mmio_bus)
+            .map_err(Error::FinalizeDevices)?;
 
         let vmwdt_cfg = fdt::VmWdtConfig {
             base: AARCH64_VMWDT_ADDR,
