@@ -311,30 +311,72 @@ impl Drop for IoreqPage {
 }
 
 impl IoreqPage {
+    /// The HSM pins a user page rather than mapping one of its own: a
+    /// private anonymous page, kept out of children, zeroed, faulted in
+    /// and locked.
     fn new() -> Result<IoreqPage> {
-        // The HSM pins a user page rather than mapping one of its own: a
-        // private anonymous page, zeroed, faulted in and locked.
-        // SAFETY: a fresh mapping owned by this object.
+        let ioreqs = IoreqPage::map()?;
+        ioreqs.keep_out_of_children()?;
+        ioreqs.fault_in_zeroed();
+        ioreqs.lock_resident();
+        Ok(ioreqs)
+    }
+
+    // A private anonymous mapping of one page, which `drop` unmaps.
+    fn map() -> Result<IoreqPage> {
+        // SAFETY: a fresh mapping, owned by the object made of it.
         let page = unsafe {
-            let p = libc::mmap(
+            libc::mmap(
                 ptr::null_mut(),
-                4096,
+                IOREQ_PAGE_SIZE,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
                 0,
-            );
-            if p == libc::MAP_FAILED {
-                return Err(Error::last());
-            }
-            ptr::write_bytes(p as *mut u8, 0, 4096);
-            if libc::mlock(p, 4096) != 0 {
-                // The HSM's pin keeps it resident all the same.
-                warn!("acrn: mlock of the ioreq page: {}", Error::last());
-            }
-            p as *mut u8
+            )
         };
-        Ok(IoreqPage { page })
+        if page == libc::MAP_FAILED {
+            return Err(Error::last());
+        }
+        Ok(IoreqPage {
+            page: page as *mut u8,
+        })
+    }
+
+    // The HSM pins the page with get_user_pages_fast (FOLL_GET), which the
+    // kernel's early copy of pinned pages at fork does not cover. After a
+    // fork -- a jailed device's process -- the page would be copy-on-write,
+    // this process's next write to a slot would move it to a fresh copy,
+    // and the hypervisor would go on using the pinned page nobody here
+    // sees: every ioreq would hang. MADV_DONTFORK is madvise(2)'s answer
+    // for a page a device writes into.
+    fn keep_out_of_children(&self) -> Result<()> {
+        // SAFETY: advice on the page this object maps.
+        let ret = unsafe {
+            libc::madvise(
+                self.page as *mut libc::c_void,
+                IOREQ_PAGE_SIZE,
+                libc::MADV_DONTFORK,
+            )
+        };
+        if ret != 0 {
+            return Err(Error::last());
+        }
+        Ok(())
+    }
+
+    fn fault_in_zeroed(&self) {
+        // SAFETY: the page this object maps, writable.
+        unsafe { ptr::write_bytes(self.page, 0, IOREQ_PAGE_SIZE) };
+    }
+
+    fn lock_resident(&self) {
+        // SAFETY: the page this object maps.
+        let ret = unsafe { libc::mlock(self.page as *const libc::c_void, IOREQ_PAGE_SIZE) };
+        if ret != 0 {
+            // The HSM's pin keeps it resident all the same.
+            warn!("acrn: mlock of the ioreq page: {}", Error::last());
+        }
     }
 
     fn field<T>(&self, slot: usize, off: usize) -> *mut T {
