@@ -1642,6 +1642,61 @@ impl AArch64 {
 mod tests {
     use super::*;
 
+    // OTG: nebula's acrn backend keeps copies of this layout, as the
+    // hypervisor crate cannot use this one (hypervisor::acrn_core::layout,
+    // ::vgic; spec E9a.5, E10.3, E12.5, E14.8). Evaluated when the tests
+    // are built: a change here that leaves the copies behind fails the
+    // build of this crate's tests.
+    const _: () = {
+        use hypervisor::acrn_core::layout;
+        use hypervisor::acrn_core::vgic;
+
+        // One of layout's fixed devices is exactly `base`, `size`.
+        const fn is_fixed_device(base: u64, size: u64) -> bool {
+            let mut i = 0;
+            while i < layout::FIXED_DEVICES.len() {
+                let range = layout::FIXED_DEVICES[i].1;
+                if range.base == base && range.size == size {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        // arch::serial maps this many bytes at each UART, a literal there.
+        const UART_SIZE: u64 = 8;
+        // The four UARTs, the RTC, the watchdog, virt cpufreq and pvtime.
+        const FIXED_DEVICE_COUNT: usize = 8;
+
+        assert!(layout::PLATFORM_MMIO_SIZE == AARCH64_PLATFORM_MMIO_SIZE);
+        assert!(layout::PCI_CAM_DEFAULT.base == AARCH64_PCI_CAM_BASE_DEFAULT);
+        assert!(layout::PCI_CAM_DEFAULT.size == AARCH64_PCI_CAM_SIZE_DEFAULT);
+        assert!(layout::PCI_MEM_DEFAULT.base == AARCH64_PCI_MEM_BASE_DEFAULT);
+        assert!(layout::PCI_MEM_DEFAULT.size == AARCH64_PCI_MEM_SIZE_DEFAULT);
+        // Those devices, and nothing else.
+        assert!(layout::FIXED_DEVICES.len() == FIXED_DEVICE_COUNT);
+        assert!(is_fixed_device(arch::SERIAL_ADDR[0], UART_SIZE));
+        assert!(is_fixed_device(arch::SERIAL_ADDR[1], UART_SIZE));
+        assert!(is_fixed_device(arch::SERIAL_ADDR[2], UART_SIZE));
+        assert!(is_fixed_device(arch::SERIAL_ADDR[3], UART_SIZE));
+        assert!(is_fixed_device(AARCH64_RTC_ADDR, AARCH64_RTC_SIZE));
+        assert!(is_fixed_device(AARCH64_VMWDT_ADDR, AARCH64_VMWDT_SIZE));
+        assert!(is_fixed_device(
+            AARCH64_VIRTFREQ_BASE,
+            AARCH64_VIRTFREQ_MAXSIZE
+        ));
+        assert!(is_fixed_device(
+            AARCH64_PVTIME_IPA_START,
+            AARCH64_PVTIME_IPA_MAX_SIZE
+        ));
+
+        assert!(vgic::GICD_SIZE == AARCH64_GIC_DIST_SIZE);
+        assert!(vgic::GICD_BASE == AARCH64_GIC_DIST_BASE);
+        assert!(vgic::GICR_STRIDE == AARCH64_GIC_REDIST_SIZE);
+        assert!(vgic::ITS_BASE == AARCH64_GIC_ITS_BASE);
+        assert!(vgic::ITS_SIZE == AARCH64_GIC_ITS_SIZE);
+    };
+
     // OTG: a hypervisor that places RAM itself (Some) or leaves it (None).
     struct RamBase(Option<GuestAddress>);
 
