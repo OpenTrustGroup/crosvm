@@ -6,6 +6,9 @@
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+// OTG: acrn's pure logic, built on every host so that it can be
+// verified there (Kani, fuzzing, unit tests).
+pub mod acrn_core;
 pub mod caps;
 #[cfg(all(unix, target_arch = "aarch64", feature = "geniezone"))]
 pub mod geniezone;

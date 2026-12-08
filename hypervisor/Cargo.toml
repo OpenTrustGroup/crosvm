@@ -5,6 +5,10 @@ authors = ["The ChromiumOS Authors"]
 edition = "2021"
 license = "BSD-3-Clause"
 
+# OTG: the workspace lints declare cfg(kani), for acrn_core's Kani proofs.
+[lints]
+workspace = true
+
 [features]
 enable_haxm_tests = []
 haxm = []
