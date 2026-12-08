@@ -38,6 +38,12 @@ cfg_if::cfg_if! {
         mod geniezone;
         #[cfg(all(target_arch = "aarch64", feature = "geniezone"))]
         pub use self::geniezone::GeniezoneKernelIrqChip;
+
+        // OTG: nebula's ACRN-style HSM (Jira OT-274).
+        #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+        mod acrn;
+        #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+        pub use self::acrn::AcrnIrqChip;
     } else if #[cfg(all(windows, feature = "whpx"))] {
         mod whpx;
         pub use self::whpx::WhpxSplitIrqChip;

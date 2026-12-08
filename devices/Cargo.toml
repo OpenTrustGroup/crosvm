@@ -23,6 +23,8 @@ audio_cras = ["libcras"]
 balloon = []
 gpu = ["gpu_display", "rutabaga_gfx"]
 gunyah = []
+# OTG: nebula's ACRN-style HSM, /dev/acrn_hsm (Jira OT-274).
+acrn = []
 libvda-stub = ["libvda/libvda-stub"]
 net = []
 pvclock = []
