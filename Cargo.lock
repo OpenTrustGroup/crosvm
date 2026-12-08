@@ -920,6 +920,7 @@ version = "0.0.1"
 dependencies = [
  "base",
  "cfg-if",
+ "cros_fdt",
  "device_virtio_block",
  "devices",
  "disk",

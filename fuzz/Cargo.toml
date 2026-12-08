@@ -26,12 +26,33 @@ vm_memory = { workspace = true }
 p9 = "0.3.1"
 rand_core = {version = "0.9.2", features = ["std"]}
 cfg-if = { workspace = true }
+# OTG: the acrn device tree fuzzer builds its trees with crosvm's writer.
+cros_fdt = { workspace = true }
 
 [target.'cfg(fuzzing)'.dependencies]
 libfuzzer-sys = "=0.4.4"
 
 [features]
 default = ["disk/qcow"]
+
+# OTG: acrn (hypervisor::acrn_core), design/acrn-spec-draft.md.
+[[bin]]
+name = "acrn_fdt_fuzzer"
+path = "fuzz_targets/acrn_fdt_fuzzer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "acrn_ioreq_fuzzer"
+path = "fuzz_targets/acrn_ioreq_fuzzer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "acrn_traps_fuzzer"
+path = "fuzz_targets/acrn_traps_fuzzer.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "block_fuzzer"

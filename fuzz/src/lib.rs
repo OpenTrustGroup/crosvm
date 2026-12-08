@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+// OTG: the acrn targets' input reader.
+pub mod acrn_input;
 pub mod rand;
 
 cfg_if::cfg_if! {
