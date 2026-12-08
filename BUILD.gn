@@ -12,7 +12,8 @@ import("//build/rust/cargo_offline_binary.gni")
 #
 # Default features are off: nebula needs no GPU, audio, USB, networking or
 # slirp, and each of those pulls C libraries the guest sysroot does not have.
-# Only the default toolchain defines it, so the binary is built once.
+# acrn turns on the backend for nebula's /dev/acrn_hsm. Only the default
+# toolchain defines it, so the binary is built once.
 #
 # minijail-sys and the libcap users in base and devices link the real C
 # libraries, built for the guest by GN: libminijail from third_party/minijail
@@ -32,7 +33,10 @@ if (current_toolchain == default_toolchain) {
   cargo_offline_binary("crosvm") {
     manifest = "Cargo.toml"
     vendor_dir = "//third_party/crosvm-crates/vendor"
-    cargo_args = [ "--no-default-features" ]
+    cargo_args = [
+      "--no-default-features",
+      "--features=acrn",
+    ]
     deps = [
       _libcap,
       _libminijail,

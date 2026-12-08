@@ -217,6 +217,9 @@ const KVM_PATH: &str = "/dev/kvm";
 const GENIEZONE_PATH: &str = "/dev/gzvm";
 #[cfg(all(target_arch = "aarch64", feature = "gunyah"))]
 static GUNYAH_PATH: &str = "/dev/gunyah";
+// OTG: nebula's ACRN-style HSM (Jira OT-274).
+#[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+use hypervisor::acrn::ACRN_PATH;
 #[cfg(target_arch = "aarch64")]
 #[cfg(feature = "halla")]
 const HALLA_PATH: &str = "/dev/halla";
@@ -2091,6 +2094,185 @@ fn run_gunyah(
     )
 }
 
+// OTG: what the acrn backend cannot do, refused before any HSM state or pool
+// memory exists (spec E15). The HSM runs the guest from the pool's memory
+// alone (no `add_memory_region`), raises edge interrupts only and serves
+// vCPU slots 0 to 11.
+#[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+fn validate_acrn(cfg: &Config) -> Result<()> {
+    use hypervisor::acrn_core::ioreq;
+
+    #[cfg(feature = "balloon")]
+    if cfg.balloon {
+        bail!("acrn: the pool's memory cannot be ballooned; use --no-balloon");
+    }
+    #[cfg(feature = "swap")]
+    if cfg.swap_dir.is_some() {
+        bail!("acrn: the pool's memory cannot be swapped");
+    }
+    if !matches!(cfg.protection_type, ProtectionType::Unprotected) {
+        bail!("acrn: protected VMs and pVM firmware are not supported");
+    }
+    if cfg.swiotlb.is_some() {
+        bail!("acrn: a static swiotlb is not supported");
+    }
+    match cfg.irq_chip.unwrap_or_default() {
+        IrqChipKind::Split => bail!("acrn does not support split irqchip mode"),
+        IrqChipKind::Userspace => bail!("acrn does not support userspace irqchip mode"),
+        IrqChipKind::Kernel { .. } => {}
+    }
+    if !cfg.disable_virtio_intx {
+        bail!(
+            "acrn: the HSM raises no level-triggered interrupts (PCI INTx); \
+             use --disable-virtio-intx"
+        );
+    }
+    if let Err(e) = ioreq::vcpus_ok(cfg.vcpu_count.unwrap_or(1), None) {
+        bail!("acrn: {}", e);
+    }
+    // These map host memory into the guest with add_memory_region, which
+    // the pool's VM cannot take.
+    for vfio in &cfg.vfio {
+        if vfio_is_platform(&vfio.path) {
+            bail!(
+                "acrn: VFIO platform devices ({}) need add_memory_region, which acrn cannot \
+                 provide",
+                vfio.path.display()
+            );
+        }
+    }
+    if !cfg.pmems.is_empty() || !cfg.pmem_ext2.is_empty() {
+        bail!("acrn: pmem devices need add_memory_region, which acrn cannot provide");
+    }
+    if cfg.pstore.is_some() {
+        bail!("acrn: pstore needs add_memory_region, which acrn cannot provide");
+    }
+    Ok(())
+}
+
+// OTG: whether the VFIO device at sysfs `path` is a platform device: its
+// subsystem is the platform bus (sysfs-bus ABI; crosvm itself learns it
+// from VFIO_DEVICE_GET_INFO, only once the device is open).
+#[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+fn vfio_is_platform(path: &Path) -> bool {
+    std::fs::read_link(path.join("subsystem"))
+        .map(|s| s.file_name() == Some(std::ffi::OsStr::new("platform")))
+        .unwrap_or(false)
+}
+
+// OTG: a user VM under nebula's ACRN-style HSM (Jira OT-274). nebula runs the
+// vCPUs and emulates the GICv3 and ITS; crosvm serves the MMIO ranges it traps
+// (see hypervisor::acrn). The VM's memory comes from nebula's guest memory
+// pool, at the address the pool chooses, rather than from crosvm.
+#[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+fn run_acrn(
+    device_path: Option<&Path>,
+    vmid: Option<u16>,
+    cfg: Config,
+    components: VmComponents,
+) -> Result<ExitState> {
+    use devices::AcrnIrqChip;
+    use hypervisor::acrn::Acrn;
+    use hypervisor::acrn::AcrnVm;
+
+    // Asked for when the command line names none; CREATE_VM answers the
+    // vmid the VM really gets, which later calls use (spec E13.3).
+    const DEFAULT_VMID: u16 = 0;
+
+    validate_acrn(&cfg)?;
+    let device_path = device_path.unwrap_or(Path::new(ACRN_PATH));
+    let vmid = vmid.unwrap_or(DEFAULT_VMID);
+    let mut hyp = Acrn::new_with_path(device_path)
+        .with_context(|| format!("failed to open the HSM {}", device_path.display()))?;
+    hyp.allocate_memory(vmid, components.memory_size)
+        .context("failed to allocate guest memory from the pool")?;
+
+    let num_vcpus = components.vcpu_properties.len();
+    let allow_vgic_its = acrn_allows_vgic_its(&cfg);
+    check_acrn_ram_layout(&hyp, &components, num_vcpus, allow_vgic_its)?;
+
+    let arch_memory_layout =
+        Arch::arch_memory_layout(&components).context("failed to create arch memory layout")?;
+    let guest_mem_layout = Arch::guest_memory_layout(&components, &arch_memory_layout, &hyp)
+        .context("failed to create guest memory layout")?;
+    let guest_mem = hyp
+        .create_guest_memory(&guest_mem_layout)
+        .context("failed to create guest memory")?;
+
+    let vm = Arc::new(
+        AcrnVm::new(&hyp, vmid, num_vcpus, guest_mem).context("failed to create vm")?,
+    );
+
+    let irq_chip = AcrnIrqChip::new(vm.clone(), num_vcpus, allow_vgic_its)
+        .context("failed to create IRQ chip")?;
+
+    run_vm(
+        cfg,
+        components,
+        &arch_memory_layout,
+        vm,
+        Arc::new(irq_chip),
+        None,
+        #[cfg(feature = "swap")]
+        None,
+    )
+}
+
+// OTG: whether the acrn VM's vGIC has an ITS (`--irqchip
+// kernel[allow-vgic-its]`).
+#[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+fn acrn_allows_vgic_its(cfg: &Config) -> bool {
+    matches!(
+        cfg.irq_chip.unwrap_or_default(),
+        IrqChipKind::Kernel {
+            allow_vgic_its: true
+        }
+    )
+}
+
+// OTG: the pool chose where RAM starts; arch::aarch64's layout must hold
+// it (spec E12).
+#[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+fn check_acrn_ram_layout(
+    hyp: &hypervisor::acrn::Acrn,
+    components: &VmComponents,
+    num_vcpus: usize,
+    allow_vgic_its: bool,
+) -> Result<()> {
+    use hypervisor::acrn_core::layout;
+    use hypervisor::acrn_core::vgic;
+
+    let cam = acrn_region_or(components.pci_config.cam, layout::PCI_CAM_DEFAULT);
+    let pci_mem = acrn_region_or(components.pci_config.mem, layout::PCI_MEM_DEFAULT);
+    let vgic = vgic::place(num_vcpus, allow_vgic_its).map_err(|e| anyhow!("acrn: {}", e))?;
+    let pool_memory = hyp.pool_memory().context("no pool memory")?;
+    let fixed_regions = layout::fixed_regions(cam, pci_mem, &vgic, num_vcpus);
+    layout::ram_ok(
+        pool_memory,
+        components.memory_size,
+        vgic::ACRN_IPA_BITS,
+        cam,
+        &fixed_regions,
+    )
+    .map_err(|e| anyhow!("acrn: {}", e))
+}
+
+// OTG: the PCI region the command line configured, as acrn_core describes
+// ranges, or `default` where it configured none (a missing size keeps the
+// default's size).
+#[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+fn acrn_region_or(
+    configured: Option<arch::MemoryRegionConfig>,
+    default: hypervisor::acrn_core::traps::Range,
+) -> hypervisor::acrn_core::traps::Range {
+    use hypervisor::acrn_core::traps::Range;
+
+    configured.map_or(default, |region| Range {
+        base: region.start,
+        size: region.size.unwrap_or(default.size),
+    })
+}
+
 /// Choose a default hypervisor if no `--hypervisor` option was specified.
 fn get_default_hypervisor() -> Option<HypervisorKind> {
     let kvm_path = Path::new(KVM_PATH);
@@ -2133,6 +2315,18 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
         }
     }
 
+    // OTG: nebula's ACRN-style HSM.
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    {
+        let acrn_path = Path::new(ACRN_PATH);
+        if acrn_path.exists() {
+            return Some(HypervisorKind::Acrn {
+                device: Some(acrn_path.to_path_buf()),
+                vmid: None,
+            });
+        }
+    }
+
     None
 }
 
@@ -2166,6 +2360,9 @@ pub fn run_config(cfg: Config) -> Result<ExitState> {
             cfg,
             components,
         ),
+        // OTG: nebula's ACRN-style HSM.
+        #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+        HypervisorKind::Acrn { device, vmid } => run_acrn(device.as_deref(), vmid, cfg, components),
     }
 }
 

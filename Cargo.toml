@@ -372,6 +372,10 @@ geniezone = ["devices/geniezone", "hypervisor/geniezone"]
 ## Enables the use of the Gunyah hypervisor
 gunyah = ["devices/gunyah", "hypervisor/gunyah"]
 
+# OTG: nebula's ACRN-style HSM, /dev/acrn_hsm (Jira OT-274).
+## Enables the use of nebula's ACRN-style hypervisor service module
+acrn = ["devices/acrn", "hypervisor/acrn"]
+
 ## Enables the use of the Halla hypervisor
 halla = ["devices/halla", "hypervisor/halla"]
 

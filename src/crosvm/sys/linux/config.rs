@@ -41,6 +41,13 @@ pub enum HypervisorKind {
         qcom_trusted_vm_id: Option<u16>,
         qcom_trusted_vm_pas_id: Option<u32>,
     },
+    // OTG: nebula's ACRN-style HSM; `vmid` is the user vmid nebula knows the
+    // VM by (Jira OT-274).
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    Acrn {
+        device: Option<PathBuf>,
+        vmid: Option<u16>,
+    },
 }
 
 // Doesn't do anything on unix.
@@ -709,6 +716,159 @@ mod tests {
                 qcom_trusted_vm_pas_id: Some(0),
             })
         );
+    }
+
+    // OTG
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn hypervisor_acrn() {
+        let config: Config = crate::crosvm::cmdline::RunCommand::from_args(
+            &[],
+            &["--hypervisor", "acrn[vmid=2]", "/dev/null"],
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        assert_eq!(
+            config.hypervisor,
+            Some(HypervisorKind::Acrn {
+                device: None,
+                vmid: Some(2),
+            })
+        );
+    }
+
+    // OTG: a configuration validate_acrn takes, plus `extra` arguments.
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn acrn_config(extra: &[&str]) -> Config {
+        let mut args = vec!["--hypervisor", "acrn", "--disable-virtio-intx"];
+        args.extend_from_slice(extra);
+        args.push("/dev/null");
+        #[allow(unused_mut)]
+        let mut cfg: Config = crate::crosvm::cmdline::RunCommand::from_args(&[], &args)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        #[cfg(feature = "balloon")]
+        {
+            cfg.balloon = false;
+        }
+        cfg
+    }
+
+    // OTG: validate_acrn's error for `cfg` names `why`.
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn assert_acrn_refuses(cfg: Config, why: &str) {
+        use crate::crosvm::sys::linux::validate_acrn;
+
+        let error = validate_acrn(&cfg).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+
+    // OTG: acrn_config with one field changed by `edit`.
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn acrn_config_with(edit: impl FnOnce(&mut Config)) -> Config {
+        let mut cfg = acrn_config(&[]);
+        edit(&mut cfg);
+        cfg
+    }
+
+    // OTG: spec E15.1, what validate_acrn takes: the base configuration
+    // (one vCPU, --disable-virtio-intx) and the most vCPUs, 12.
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn hypervisor_acrn_takes_the_base_config_and_12_vcpus() {
+        use crate::crosvm::sys::linux::validate_acrn;
+
+        validate_acrn(&acrn_config(&[])).unwrap();
+        validate_acrn(&acrn_config_with(|cfg| cfg.vcpu_count = Some(12))).unwrap();
+    }
+
+    // OTG: spec E15.1, more than 12 vCPUs, or none.
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn hypervisor_acrn_refuses_a_vcpu_count_outside_1_to_12() {
+        let thirteen_vcpus = acrn_config_with(|cfg| cfg.vcpu_count = Some(13));
+        assert_acrn_refuses(thirteen_vcpus, "13 vCPUs");
+        let no_vcpu = acrn_config_with(|cfg| cfg.vcpu_count = Some(0));
+        assert_acrn_refuses(no_vcpu, "0 vCPUs");
+    }
+
+    // OTG: spec E15.1, INTx, which the HSM raises as an edge.
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn hypervisor_acrn_refuses_intx() {
+        assert_acrn_refuses(
+            acrn_config_with(|cfg| cfg.disable_virtio_intx = false),
+            "--disable-virtio-intx",
+        );
+    }
+
+    // OTG: spec E15.1, what needs memory or modes outside the pool's VM.
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn hypervisor_acrn_refuses_protected_vms_swiotlb_pmem_and_pstore() {
+        assert_acrn_refuses(acrn_config(&["--protected-vm"]), "protected");
+        assert_acrn_refuses(acrn_config(&["--swiotlb", "64"]), "swiotlb");
+        assert_acrn_refuses(acrn_config(&["--pmem", "/dev/null"]), "pmem");
+        assert_acrn_refuses(
+            acrn_config(&["--pstore", "path=/dev/null,size=4096"]),
+            "pstore",
+        );
+    }
+
+    // OTG: spec E15.1, split and userspace irqchips: nebula emulates the
+    // GIC itself.
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn hypervisor_acrn_refuses_split_and_userspace_irqchips() {
+        use crate::crosvm::config::IrqChipKind;
+
+        assert_acrn_refuses(
+            acrn_config_with(|cfg| cfg.irq_chip = Some(IrqChipKind::Split)),
+            "split irqchip",
+        );
+        assert_acrn_refuses(
+            acrn_config_with(|cfg| cfg.irq_chip = Some(IrqChipKind::Userspace)),
+            "userspace irqchip",
+        );
+    }
+
+    // OTG: spec E15.1, a balloon: the pool's memory cannot shrink.
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn", feature = "balloon"))]
+    fn hypervisor_acrn_refuses_a_balloon() {
+        assert_acrn_refuses(acrn_config_with(|cfg| cfg.balloon = true), "ballooned");
+    }
+
+    // OTG: spec E15, vfio-platform.
+    #[test]
+    #[cfg(all(target_arch = "aarch64", feature = "acrn"))]
+    fn hypervisor_acrn_refuses_vfio_platform_devices() {
+        use crate::crosvm::sys::linux::validate_acrn;
+        use crate::crosvm::sys::linux::vfio_is_platform;
+
+        let dir = tempfile::tempdir().unwrap();
+        let platform = dir.path().join("1c000000.dma");
+        let pci = dir.path().join("0000:00:01.0");
+        std::fs::create_dir_all(&platform).unwrap();
+        std::fs::create_dir_all(&pci).unwrap();
+        std::os::unix::fs::symlink("../../../bus/platform", platform.join("subsystem")).unwrap();
+        std::os::unix::fs::symlink("../../../bus/pci", pci.join("subsystem")).unwrap();
+        assert!(vfio_is_platform(&platform));
+        assert!(!vfio_is_platform(&pci));
+        assert!(!vfio_is_platform(&dir.path().join("missing")));
+
+        let mut cfg = acrn_config(&[]);
+        cfg.vfio.push(VfioOption {
+            path: platform,
+            iommu: Default::default(),
+            guest_address: None,
+            dt_symbol: None,
+        });
+        let e = validate_acrn(&cfg).unwrap_err().to_string();
+        assert!(e.contains("VFIO platform"), "{e}");
     }
 
     #[test]
