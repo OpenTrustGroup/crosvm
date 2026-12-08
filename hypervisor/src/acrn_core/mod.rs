@@ -15,4 +15,7 @@
 // by hand; acrn::acrn_sys re-exports it for the backend.
 #[path = "../acrn/acrn_sys/bindings.rs"]
 pub mod bindings;
+pub mod fdt;
 pub mod ioreq;
+pub mod traps;
+pub mod vgic;
