@@ -6,6 +6,13 @@
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+// OTG: nebula's ACRN-style hypervisor service module (Jira OT-278).
+#[cfg(all(
+    any(target_os = "android", target_os = "linux"),
+    target_arch = "aarch64",
+    feature = "acrn"
+))]
+pub mod acrn;
 // OTG: acrn's pure logic, built on every host so that it can be
 // verified there (Kani, fuzzing, unit tests).
 pub mod acrn_core;
@@ -122,6 +129,8 @@ pub enum BalloonEvent {
 /// When adding a new one, also update the HypervisorFfi in crosvm_control/src/lib.rs
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum HypervisorKind {
+    // OTG: nebula's ACRN-style HSM (Jira OT-274).
+    Acrn,
     Geniezone,
     Gunyah,
     Halla,

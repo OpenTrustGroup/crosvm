@@ -17,6 +17,8 @@ halla = []
 geniezone = []
 gvm = []
 gunyah = []
+# OTG: nebula's ACRN-style HSM, /dev/acrn_hsm (Jira OT-274).
+acrn = []
 noncoherent-dma = []
 
 [dependencies]

@@ -17,6 +17,8 @@
 pub mod bindings;
 pub mod fdt;
 pub mod ioreq;
+pub mod irq;
 pub mod layout;
 pub mod traps;
 pub mod vgic;
+pub mod vm_config;
