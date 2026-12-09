@@ -7,7 +7,8 @@
 //! OTG: the ioreq protocol of nebula's ACRN-style HSM, as `acrn`'s
 //! device model reads and answers it: pure functions over one slot's bytes,
 //! so that they build and are checked on any host (Kani proofs at the end,
-//! fuzz/fuzz_targets/acrn_ioreq_fuzzer.rs, unit tests).
+//! fuzz/fuzz_targets/acrn_ioreq_fuzzer.rs for the slot path and
+//! acrn_async_fuzzer.rs for `decode_async`, unit tests).
 //!
 //! Everything a slot holds comes from the guest through the SOS kernel; no
 //! value in it is trusted.

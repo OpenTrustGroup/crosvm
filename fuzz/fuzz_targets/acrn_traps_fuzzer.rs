@@ -24,12 +24,27 @@
 //! disjoint, not touching, covers every input byte and holds no page
 //! without an input byte, so equality checks coverage (E9.3) and tightness
 //! (E9.4, the over-rounding defect) at once.
+//!
+//! A second mode fuzzes the bell pages of spec E6.3/E6.4 on a bus of
+//! virtio-pci BAR 0s, other BARs and stray ranges:
+//! `hypervisor::acrn_core::ioevent::bell_page` (a BAR 0's notification
+//! page, the page at offset 0x3000, only if the BAR holds it whole),
+//! `without_bell_pages` (the served ranges with the bell pages cut out:
+//! byte sets in u128), and the two passed on to `trap_set` as
+//! init_arch does (E9a): no synchronous trap ever covers a bell page,
+//! bell pages inside their BAR 0s never stop the start, and the edge
+//! cases of E6.4 hold exactly: a served range reaching 2^64 is passed on
+//! whole and refused as an overflow (a), a bell page only partly served
+//! stays and is refused as an overlap (b), and an unaligned BAR 0 or one
+//! not holding its notification page has no bell page (c).
 
 #![cfg(not(test))]
 #![no_main]
 
 use crosvm_fuzz::acrn_input::Input;
 use crosvm_fuzz::fuzz_target;
+use hypervisor::acrn_core::ioevent::bell_page;
+use hypervisor::acrn_core::ioevent::without_bell_pages;
 use hypervisor::acrn_core::traps::trap_set;
 use hypervisor::acrn_core::traps::Range;
 use hypervisor::acrn_core::traps::TrapError;
@@ -37,6 +52,8 @@ use hypervisor::acrn_core::traps::TrapError;
 const PAGE: u128 = 4096;
 /// 2^64: one past the last address.
 const TOP: u128 = 1 << 64;
+/// Spec E6.3: crosvm's notification region, a page at BAR 0 + 0x3000.
+const NOTIFICATION_OFFSET: u128 = 0x3000;
 
 // The bus the input builds.
 const MAX_CLUSTERS: usize = 4;
@@ -76,6 +93,56 @@ const MAX_DUPLICATES: usize = 8;
 /// One range in 16 is empty, anywhere (E9.5).
 const EMPTY_RANGE_ONE_IN: usize = 16;
 
+// The virtio bus of the bell page mode.
+const MAX_STRAY_RANGES: usize = 16;
+/// A BAR 0 off its page alignment (E6.4 c): one in 16.
+const UNALIGNED_BAR0_ONE_IN: usize = 16;
+
+/// What a bus has near 2^64. Most buses have nothing there, so that they
+/// reach the E6.4 b and held-whole checks; the first entry is also what a
+/// used-up input (zeros) picks.
+#[derive(Clone, Copy)]
+enum NearTheTop {
+    Nothing,
+    /// A range that is anything, wrapping past 2^64 too.
+    AnyRange,
+    /// A range ending exactly at 2^64 (E6.4 a, Q10).
+    RangeEndingAtTop,
+}
+
+const NEAR_THE_TOP_KINDS: [(usize, NearTheTop); 3] = [
+    (13, NearTheTop::Nothing),
+    (1, NearTheTop::AnyRange),
+    (2, NearTheTop::RangeEndingAtTop),
+];
+const MAX_DEVICES: usize = 8;
+/// Edge BAR 0s start 1..=8 pages below 2^64.
+const MAX_PAGES_BELOW_TOP: usize = 8;
+/// The PCI window of the virtio devices moves in 1 MiB steps.
+const DEVICE_WINDOW_STEP: u64 = 0x10_0000;
+/// (weight, size) of a BAR 0: crosvm's virtio-pci BAR 0 most, smaller
+/// ones (no whole notification page) and larger ones too.
+const BAR0_SIZES: [(usize, u64); 6] = [
+    (4, 0x4000),
+    (1, 0x1000),
+    (1, 0x2000),
+    (2, 0x8000),
+    (1, 0x1_0000),
+    (1, 0x10_0000),
+];
+const OTHER_BAR_SIZES: [u64; 3] = [0x1000, 0x4000, 0x10_0000];
+const MAX_EXTRA_BELL_PAGES: usize = 4;
+/// BAR 0 sizes around a notification page's end (0x4000).
+const EDGE_BAR0_SIZES: [u64; 6] = [0, 0x3fff, 0x4000, 0x4001, 0x8000, u64::MAX];
+
+#[derive(Clone, Copy)]
+enum Mode {
+    TrapSet,
+    BellPages,
+}
+
+const MODES: [(usize, Mode); 2] = [(1, Mode::TrapSet), (1, Mode::BellPages)];
+
 // ---- u128 intervals ----
 
 /// The bytes [start, end), in u128 so that an end of 2^64 or more is
@@ -92,6 +159,15 @@ impl Interval {
         Interval {
             start,
             end: start + range.size as u128,
+        }
+    }
+
+    /// The page at `page_base`.
+    fn page(page_base: u64) -> Interval {
+        let start = page_base as u128;
+        Interval {
+            start,
+            end: start + PAGE,
         }
     }
 
@@ -141,6 +217,29 @@ fn maximal_runs(mut intervals: Vec<Interval>) -> Vec<Interval> {
 
 fn page_holding(address: u64) -> u64 {
     address & !(PAGE as u64 - 1)
+}
+
+/// `whole` without the bytes of `holes`.
+fn subtract(whole: Interval, holes: &[Interval]) -> Vec<Interval> {
+    let mut remaining = vec![whole];
+    for hole in holes {
+        remaining = remaining
+            .into_iter()
+            .flat_map(|piece| {
+                let below = Interval {
+                    start: piece.start,
+                    end: piece.end.min(hole.start),
+                };
+                let above = Interval {
+                    start: piece.start.max(hole.end),
+                    end: piece.end,
+                };
+                [below, above]
+            })
+            .filter(|piece| !piece.is_empty())
+            .collect();
+    }
+    remaining
 }
 
 // ---- the oracle for trap_set (E9) ----
@@ -546,7 +645,375 @@ fn fuzz_trap_set(input: &mut Input) {
     check_same_result(&scenario.ranges, &scenario.excluded, &first, &again);
 }
 
+// ---- the oracle for bell pages (E6.3, E6.4 a-c, E9a.4-5) ----
+
+/// A BAR 0's notification page (E6.3), worked out here from the spec.
+struct NotificationPage {
+    start: u128,
+    /// E6.4 c: the BAR 0 is page-aligned and holds the whole page, inside
+    /// the address space.
+    is_a_bell: bool,
+}
+
+fn notification_page_of(bar0: &Range) -> NotificationPage {
+    let bar = Interval::of(bar0);
+    let start = bar.start + NOTIFICATION_OFFSET;
+    let page_end = start + PAGE;
+    let held = page_end <= bar.end && page_end <= TOP;
+    let aligned = bar.start.is_multiple_of(PAGE);
+    NotificationPage {
+        start,
+        is_a_bell: aligned && held,
+    }
+}
+
+/// E6.3, E6.4 c: a BAR 0's bell page is its notification page, at offset
+/// 0x3000, if the BAR 0 is page-aligned and holds that whole page; None
+/// otherwise.
+fn check_bell_page(bar0: Range, got: Option<u64>) {
+    let page = notification_page_of(&bar0);
+    let expected = page.is_a_bell.then_some(page.start as u64);
+    assert_eq!(got, expected, "E6.3/E6.4 c bell page of {bar0:?}");
+}
+
+/// Whether `range` ends at or past 2^64 (exactly 2^64 included, Q10).
+fn reaches_top(range: &Range) -> bool {
+    Interval::of(range).end >= TOP
+}
+
+/// E6.4: the served bytes `without_bell_pages` keeps. A range that
+/// reaches 2^64 is kept whole (a), for trap_set to refuse as an overflow;
+/// from any other range every bell page it holds whole is cut out, and a
+/// page it only overlaps stays (b), for trap_set to refuse.
+fn served_without_bells(served: &[Range], bell_pages: &[u64]) -> Vec<Interval> {
+    let pages: Vec<Interval> = bell_pages
+        .iter()
+        .map(|&page| Interval::page(page))
+        .collect();
+    let mut kept = Vec::new();
+    for range in served {
+        let bytes = Interval::of(range);
+        if reaches_top(range) {
+            kept.push(bytes);
+            continue;
+        }
+        let holes: Vec<Interval> = pages
+            .iter()
+            .copied()
+            .filter(|page| bytes.contains(page))
+            .collect();
+        kept.extend(subtract(bytes, &holes));
+    }
+    maximal_runs(kept)
+}
+
+/// E6.4 a, b: `without_bell_pages` keeps exactly the bytes the spec says.
+fn check_without_bell_pages(served: &[Range], bell_pages: &[u64], got: &[Range]) {
+    let kept = maximal_runs(got.iter().map(Interval::of).collect());
+    let expected = served_without_bells(served, bell_pages);
+    assert_eq!(
+        kept, expected,
+        "E6.4 a/b without_bell_pages bytes: {got:x?}"
+    );
+}
+
+/// Whether a bell page shares a byte with a served range that does not
+/// hold it whole (an empty range has no byte, E9.5).
+fn some_bell_page_partly_served(served: &[Range], bell_pages: &[u64]) -> bool {
+    let partly = |bytes: &Interval, page: &Interval| bytes.overlaps(page) && !bytes.contains(page);
+    let mut non_empty = served.iter().filter(|range| range.size != 0);
+    non_empty.any(|range| {
+        let bytes = Interval::of(range);
+        bell_pages
+            .iter()
+            .any(|&page| partly(&bytes, &Interval::page(page)))
+    })
+}
+
+/// E6.4, E9a.4-5: init_arch traps `trap_set(served without bell pages,
+/// excluded)` with the bell pages excluded: no trap covers a bell page; a
+/// range reaching 2^64 is refused (a: Overflow), a bell page only partly
+/// served is refused (b: Overlaps), and bell pages held whole by their
+/// ranges never stop the start.
+fn check_bells_never_trapped(served: &[Range], bell_pages: &[u64]) {
+    let synchronous = without_bell_pages(served, bell_pages);
+    let excluded: Vec<Range> = bell_pages
+        .iter()
+        .map(|&page| Range {
+            base: page,
+            size: PAGE as u64,
+        })
+        .collect();
+    let got = trap_set(&synchronous, &excluded);
+    check_trap_set(&synchronous, &excluded, &got);
+    let traps: &[Range] = got.as_deref().unwrap_or_default();
+    for trap in traps {
+        let trap_bytes = Interval::of(trap);
+        let covers_a_bell = bell_pages
+            .iter()
+            .any(|&page| trap_bytes.overlaps(&Interval::page(page)));
+        assert!(
+            !covers_a_bell,
+            "E6.4 synchronous trap {trap:x?} covers a bell page"
+        );
+    }
+    let overflows = !spec_outcome(&synchronous, &excluded).overflowing.is_empty();
+    if served.iter().any(reaches_top) {
+        // E6.4 a: passed on whole, so trap_set sees the overflow.
+        assert!(
+            overflows,
+            "E6.4 a a range reaching 2^64 was cut: {synchronous:x?}"
+        );
+    }
+    let partly_served = some_bell_page_partly_served(served, bell_pages);
+    match (overflows, partly_served) {
+        // E9 leaves the kind open when both errors apply.
+        (true, true) => assert!(got.is_err(), "E6.4 a/b/E9.6 not refused: {got:x?}"),
+        // E6.4 a: a range reaching 2^64 is refused as an overflow, also
+        // when it holds a bell page whole.
+        (true, false) => {
+            let refused = matches!(got, Err(TrapError::Overflow(_)));
+            assert!(
+                refused,
+                "E6.4 a/E9.6 an overflow not refused as one: {got:x?}"
+            );
+        }
+        (false, true) => {
+            let refused = matches!(got, Err(TrapError::Overlaps { .. }));
+            assert!(
+                refused,
+                "E6.4 b/E9a.5 a partly served bell page not refused: {got:x?}"
+            );
+        }
+        (false, false) => assert!(
+            got.is_ok(),
+            "E6.4/E9a.4 bell pages held whole refused: {got:x?}"
+        ),
+    }
+}
+
+// ---- the bell page scenario, decoded from the input ----
+
+#[derive(Clone, Copy)]
+enum ExtraBellKind {
+    /// The page of some served byte: held whole, or only overlapping.
+    PageOfAServedByte,
+    Anywhere,
+    TopPage,
+    Duplicate,
+}
+
+const EXTRA_BELL_KINDS: [(usize, ExtraBellKind); 4] = [
+    (3, ExtraBellKind::PageOfAServedByte),
+    (1, ExtraBellKind::Anywhere),
+    (1, ExtraBellKind::TopPage),
+    (1, ExtraBellKind::Duplicate),
+];
+
+#[derive(Clone, Copy)]
+enum EdgeBaseKind {
+    BelowTop,
+    PageAligned,
+    Unaligned,
+}
+
+const EDGE_BASE_KINDS: [(usize, EdgeBaseKind); 3] = [
+    (1, EdgeBaseKind::BelowTop),
+    (1, EdgeBaseKind::PageAligned),
+    (1, EdgeBaseKind::Unaligned),
+];
+
+struct BellScenario {
+    /// The bus: stray ranges, BAR 0s and other BARs.
+    served: Vec<Range>,
+    /// The virtio-pci BAR 0s among `served`.
+    bar0s: Vec<Range>,
+    /// BAR 0s at the edges of E6.3, for `bell_page` alone.
+    edge_bar0s: Vec<Range>,
+    /// Bell pages besides the BAR 0s' own (adversarial).
+    extra_bell_pages: Vec<u64>,
+}
+
+fn decode_bell_scenario(input: &mut Input) -> BellScenario {
+    let mut served = decode_stray_ranges(input);
+    match input.pick_weighted(&NEAR_THE_TOP_KINDS) {
+        NearTheTop::Nothing => {}
+        NearTheTop::AnyRange => served.push(decode_any_range(input)),
+        NearTheTop::RangeEndingAtTop => served.push(decode_range_ending_at_top(input)),
+    }
+    let (bar0s, other_bars) = decode_virtio_devices(input);
+    served.extend(&bar0s);
+    served.extend(&other_bars);
+    let edge_bar0s = (0..input.below(MAX_DEVICES))
+        .map(|_| decode_edge_bar0(input))
+        .collect();
+    let mut extra_bell_pages = Vec::new();
+    for _ in 0..input.below(MAX_EXTRA_BELL_PAGES + 1) {
+        let page = decode_extra_bell_page(input, &served, &extra_bell_pages);
+        extra_bell_pages.push(page);
+    }
+    BellScenario {
+        served,
+        bar0s,
+        edge_bar0s,
+        extra_bell_pages,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StraySizeKind {
+    Small,
+    Edge,
+    PowerOfTwo,
+}
+
+const STRAY_SIZE_KINDS: [(usize, StraySizeKind); 3] = [
+    (6, StraySizeKind::Small),
+    (2, StraySizeKind::Edge),
+    (4, StraySizeKind::PowerOfTwo),
+];
+
+/// Ranges crosvm's bus has besides the virtio BARs: in low MMIO or the PCI
+/// window, never empty, never near 2^64.
+fn decode_stray_ranges(input: &mut Input) -> Vec<Range> {
+    (0..input.below(MAX_STRAY_RANGES))
+        .map(|_| decode_stray_range(input))
+        .collect()
+}
+
+fn decode_stray_range(input: &mut Input) -> Range {
+    let base = if input.bool() {
+        input.below(LOW_MMIO_END) as u64
+    } else {
+        let step = input.below(PCI_WINDOW_STEPS) as u64;
+        let offset = input.below(CLUSTER_SPREAD) as u64;
+        PCI_WINDOW_BASE + step * PCI_WINDOW_STEP + offset
+    };
+    let size = match input.pick_weighted(&STRAY_SIZE_KINDS) {
+        StraySizeKind::Small => 1 + input.below(SMALL_RANGE_LIMIT) as u64,
+        StraySizeKind::Edge => input.pick(&EDGE_SIZES),
+        StraySizeKind::PowerOfTwo => 1u64 << input.below(POWER_OF_TWO_BITS),
+    };
+    Range { base, size }
+}
+
+/// A range ending exactly at 2^64 (E6.4 a, Q10), starting 1..=8 pages
+/// below it, now and then off page alignment.
+fn decode_range_ending_at_top(input: &mut Input) -> Range {
+    let pages_below_top = 1 + input.below(MAX_PAGES_BELOW_TOP) as u128;
+    let mut base = TOP - pages_below_top * PAGE;
+    if input.bool() {
+        base += input.below(PAGE as usize) as u128; // 0..=4095
+    }
+    Range {
+        base: base as u64,
+        size: (TOP - base) as u64,
+    }
+}
+
+/// Virtio-pci devices packed into a PCI window, each BAR aligned to its
+/// size; now and then a BAR 0 off its alignment.
+fn decode_virtio_devices(input: &mut Input) -> (Vec<Range>, Vec<Range>) {
+    let mut next_free = PCI_WINDOW_BASE + input.u16() as u64 * DEVICE_WINDOW_STEP;
+    let mut bar0s = Vec::new();
+    let mut other_bars = Vec::new();
+    for _ in 0..input.below(MAX_DEVICES + 1) {
+        let mut bar0 = place_bar(&mut next_free, input.pick_weighted(&BAR0_SIZES));
+        if input.one_in(UNALIGNED_BAR0_ONE_IN) {
+            let off_alignment = 1 + input.below(PAGE as usize - 1) as u64; // 1..=4095
+            bar0.base += off_alignment;
+        }
+        bar0s.push(bar0);
+        if input.bool() {
+            other_bars.push(place_bar(&mut next_free, input.pick(&OTHER_BAR_SIZES)));
+        }
+    }
+    (bar0s, other_bars)
+}
+
+/// A BAR of `size` at the first address from `next_free` aligned to its
+/// size; moves `next_free` past it.
+fn place_bar(next_free: &mut u64, size: u64) -> Range {
+    let base = next_free.div_ceil(size) * size;
+    *next_free = base + size;
+    Range { base, size }
+}
+
+fn decode_edge_bar0(input: &mut Input) -> Range {
+    let base = match input.pick_weighted(&EDGE_BASE_KINDS) {
+        EdgeBaseKind::BelowTop => {
+            let pages_below_top = 1 + input.below(MAX_PAGES_BELOW_TOP) as u64;
+            0u64.wrapping_sub(pages_below_top * PAGE as u64)
+        }
+        EdgeBaseKind::PageAligned => page_holding(input.u64()),
+        EdgeBaseKind::Unaligned => input.u64(),
+    };
+    let size = if input.bool() {
+        input.pick(&EDGE_BAR0_SIZES)
+    } else {
+        input.u64()
+    };
+    Range { base, size }
+}
+
+fn decode_extra_bell_page(input: &mut Input, served: &[Range], bells_so_far: &[u64]) -> u64 {
+    let kind = input.pick_weighted(&EXTRA_BELL_KINDS);
+    let page = match kind {
+        ExtraBellKind::PageOfAServedByte => decode_page_of_a_served_byte(input, served),
+        ExtraBellKind::Duplicate => decode_one_of(input, bells_so_far),
+        ExtraBellKind::TopPage => Some(page_holding(u64::MAX)),
+        ExtraBellKind::Anywhere => None,
+    };
+    match page {
+        Some(page) => page,
+        None => page_holding(input.u64()),
+    }
+}
+
+fn decode_one_of(input: &mut Input, pages: &[u64]) -> Option<u64> {
+    if pages.is_empty() {
+        return None;
+    }
+    Some(input.pick(pages))
+}
+
+fn decode_page_of_a_served_byte(input: &mut Input, served: &[Range]) -> Option<u64> {
+    if served.is_empty() {
+        return None;
+    }
+    let range = input.pick(served);
+    let offset = input.u64() % range.size.max(1);
+    Some(page_holding(range.base.wrapping_add(offset)))
+}
+
+/// The bell pages init_arch makes (E6): the notification page of every
+/// page-aligned BAR 0 that holds it (worked out here, not by `bell_page`).
+fn bell_pages_of(bar0s: &[Range]) -> Vec<u64> {
+    let mut pages = Vec::new();
+    for page in bar0s.iter().map(notification_page_of) {
+        if page.is_a_bell {
+            pages.push(page.start as u64);
+        }
+    }
+    pages
+}
+
+fn fuzz_bell_pages(input: &mut Input) {
+    let scenario = decode_bell_scenario(input);
+    for &bar0 in scenario.bar0s.iter().chain(&scenario.edge_bar0s) {
+        check_bell_page(bar0, bell_page(bar0));
+    }
+    let mut bell_pages = bell_pages_of(&scenario.bar0s);
+    bell_pages.extend(&scenario.extra_bell_pages);
+    let synchronous = without_bell_pages(&scenario.served, &bell_pages);
+    check_without_bell_pages(&scenario.served, &bell_pages, &synchronous);
+    check_bells_never_trapped(&scenario.served, &bell_pages);
+}
+
 fuzz_target!(|bytes| {
     let mut input = Input::new(bytes);
-    fuzz_trap_set(&mut input);
+    match input.pick_weighted(&MODES) {
+        Mode::TrapSet => fuzz_trap_set(&mut input),
+        Mode::BellPages => fuzz_bell_pages(&mut input),
+    }
 });

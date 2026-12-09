@@ -37,6 +37,12 @@ default = ["disk/qcow"]
 
 # OTG: acrn (hypervisor::acrn_core), design/acrn-spec-draft.md.
 [[bin]]
+name = "acrn_async_fuzzer"
+path = "fuzz_targets/acrn_async_fuzzer.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "acrn_fdt_fuzzer"
 path = "fuzz_targets/acrn_fdt_fuzzer.rs"
 test = false
