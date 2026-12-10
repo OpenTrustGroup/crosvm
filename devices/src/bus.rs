@@ -417,6 +417,15 @@ impl Bus {
         self.bus_type
     }
 
+    // OTG: what a hypervisor that forwards only the accesses it is told of
+    // (nebula's acrn) reads from the bus once it is complete
+    // (`IrqChip::finalize_devices`): the ranges to trap.
+
+    /// The ranges devices occupy on the bus, in ascending order.
+    pub fn ranges(&self) -> Vec<BusRange> {
+        self.devices.lock().keys().copied().collect()
+    }
+
     /// Sets the id that will be used for BusAccessInfo.
     pub fn set_access_id(&mut self, id: usize) {
         self.access_id = id;
@@ -972,6 +981,44 @@ mod tests {
         assert_eq!(bus.insert(dev.clone(), 0x20, 0x05), Ok(()));
         assert_eq!(bus.insert(dev.clone(), 0x25, 0x05), Ok(()));
         assert_eq!(bus.insert(dev, 0x0, 0x10), Ok(()));
+    }
+
+    // OTG: Bus::ranges.
+    #[test]
+    fn bus_ranges_lists_what_is_inserted_in_order() {
+        // BusRange's equality compares bases only: compare (base, len).
+        fn ranges(bus: &Bus) -> Vec<(u64, u64)> {
+            bus.ranges().iter().map(|r| (r.base, r.len)).collect()
+        }
+        let bus = Bus::new(BusType::Mmio);
+        let dev = Arc::new(Mutex::new(MockDevice::new()));
+        assert_eq!(ranges(&bus), vec![]);
+        assert_eq!(bus.insert(dev.clone(), 0x3000, 0x1000), Ok(()));
+        assert_eq!(bus.insert(dev.clone(), 0x3f8, 0x8), Ok(()));
+        assert_eq!(bus.insert(dev.clone(), 0x1_0000, 0x100_0000), Ok(()));
+        assert_eq!(bus.insert(dev.clone(), 0x2000, 0x1000), Ok(()));
+        // A refused insert adds nothing.
+        assert!(bus.insert(dev.clone(), 0x2800, 0x10).is_err());
+        assert_eq!(
+            ranges(&bus),
+            vec![
+                (0x3f8, 0x8),
+                (0x2000, 0x1000),
+                (0x3000, 0x1000),
+                (0x1_0000, 0x100_0000)
+            ]
+        );
+        assert_eq!(bus.remove(0x2000, 0x1000), Ok(()));
+        assert_eq!(bus.insert(dev, 0x2000, 0x10), Ok(()));
+        assert_eq!(
+            ranges(&bus),
+            vec![
+                (0x3f8, 0x8),
+                (0x2000, 0x10),
+                (0x3000, 0x1000),
+                (0x1_0000, 0x100_0000)
+            ]
+        );
     }
 
     #[test]
