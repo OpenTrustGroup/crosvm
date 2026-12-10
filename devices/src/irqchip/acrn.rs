@@ -28,6 +28,7 @@ use base::Error;
 use base::Event;
 use base::Result;
 use hypervisor::acrn::AcrnVm;
+use hypervisor::acrn::AsyncWriter;
 use hypervisor::acrn_core::irq;
 use hypervisor::acrn_core::traps::Range;
 use hypervisor::acrn_core::vgic;
@@ -41,6 +42,7 @@ use libc::ENOTSUP;
 use sync::Mutex;
 
 use crate::Bus;
+use crate::BusRange;
 use crate::IrqChip;
 use crate::IrqChipAArch64;
 use crate::IrqChipCap;
@@ -55,8 +57,8 @@ use crate::AARCH64_GIC_NR_SPIS;
 // acrn_core::irq::msi_entry decides it (spec E14): a GIC pin as a wired SPI,
 // an MSI the guest programmed for the ITS as an ITS event of the device's
 // requester ID (as KVM_MSI_VALID_DEVID gives it). `its` is where the VM's
-// ITS is, if it has one.
-fn target(source: &IrqSource, its: Option<u64>) -> Result<(u64, u64)> {
+// ITS is, if it has one. Returns the irqfd's (msi_addr, msi_data).
+fn irqfd_target(source: &IrqSource, its: Option<u64>) -> Result<(u64, u64)> {
     let source = match *source {
         IrqSource::Irqchip {
             chip: IrqSourceChip::Gic,
@@ -79,6 +81,30 @@ fn target(source: &IrqSource, its: Option<u64>) -> Result<(u64, u64)> {
     })
 }
 
+// A GIC pin, as KVM's default routing table routes GSI `pin` to it.
+fn gic_pin(pin: u32) -> IrqSource {
+    IrqSource::Irqchip {
+        chip: IrqSourceChip::Gic,
+        pin,
+    }
+}
+
+// KVM's default routing table: GSI n is SPI n, for every SPI arch
+// describes.
+fn default_routes() -> BTreeMap<u32, IrqSource> {
+    (0..AARCH64_GIC_NR_SPIS)
+        .map(|pin| (pin, gic_pin(pin)))
+        .collect()
+}
+
+// Bus ranges as acrn_core describes ranges.
+fn acrn_ranges(bus_ranges: impl IntoIterator<Item = BusRange>) -> impl Iterator<Item = Range> {
+    bus_ranges.into_iter().map(|range| Range {
+        base: range.base,
+        size: range.len,
+    })
+}
+
 /// The irqchip of an `AcrnVm`: a GSI routing table and the irqfds the HSM
 /// raises for it.
 pub struct AcrnIrqChip {
@@ -94,63 +120,63 @@ impl AcrnIrqChip {
     /// Places the vGIC nebula is to emulate for `num_vcpus` vCPUs, with an
     /// ITS if `allow_vgic_its`, at the addresses arch::aarch64 describes.
     pub fn new(vm: Arc<AcrnVm>, num_vcpus: usize, allow_vgic_its: bool) -> Result<Self> {
-        // Where arch::aarch64 describes the GIC to the guest.
         let vgic = vgic::place(num_vcpus, allow_vgic_its).map_err(|e| {
             error!("acrn: {}", e);
             Error::new(libc::EINVAL)
         })?;
         vm.set_vgic(vgic);
-        let routes = (0..AARCH64_GIC_NR_SPIS)
-            .map(|pin| {
-                (
-                    pin,
-                    IrqSource::Irqchip {
-                        chip: IrqSourceChip::Gic,
-                        pin,
-                    },
-                )
-            })
-            .collect();
         Ok(AcrnIrqChip {
             vm,
             its: vgic.its_paddr,
-            routes: Mutex::new(routes),
+            routes: Mutex::new(default_routes()),
             events: Mutex::new(Vec::new()),
         })
     }
 
     // Points every event of `gsi` at its current route, or at nothing if it
     // has none.
-    fn apply_route(&self, gsi: u32) -> Result<()> {
+    fn repoint_events_of(&self, gsi: u32) -> Result<()> {
         let routes = self.routes.lock();
-        for (_, evt) in self.events.lock().iter().filter(|(g, _)| *g == gsi) {
-            self.vm.unregister_irqfd(evt)?;
+        for (_, event) in self.events.lock().iter().filter(|(g, _)| *g == gsi) {
+            self.vm.unregister_irqfd(event)?;
             if let Some(source) = routes.get(&gsi) {
-                self.vm.register_irqfd(evt, target(source, self.its)?)?;
+                let target = irqfd_target(source, self.its)?;
+                self.vm.register_irqfd(event, target)?;
             }
         }
         Ok(())
     }
 
+    // Replaces the whole routing table with `routes`; returns every GSI
+    // whose route may have changed: those of the old table and the new.
+    fn replace_routes(&self, routes: &[IrqRoute]) -> Vec<u32> {
+        let mut table = self.routes.lock();
+        let mut gsis: Vec<u32> = table.keys().copied().collect();
+        *table = routes.iter().map(|r| (r.gsi, r.source)).collect();
+        gsis.extend(table.keys().copied());
+        gsis
+    }
+
     // Points `trigger` at the route of `irq` and keeps it with that GSI.
     fn register_trigger(&self, irq: u32, trigger: &Event) -> Result<()> {
-        let evt = trigger.try_clone()?;
+        let event = trigger.try_clone()?;
         if let Some(source) = self.routes.lock().get(&irq) {
-            self.vm.register_irqfd(&evt, target(source, self.its)?)?;
+            let target = irqfd_target(source, self.its)?;
+            self.vm.register_irqfd(&event, target)?;
         }
-        self.events.lock().push((irq, evt));
+        self.events.lock().push((irq, event));
         Ok(())
     }
 
     fn unregister_trigger(&self, irq: u32, trigger: &Event) -> Result<()> {
         self.events
             .lock()
-            .retain(|(g, evt)| !(*g == irq && evt == trigger));
+            .retain(|(gsi, event)| !(*gsi == irq && event == trigger));
         self.vm.unregister_irqfd(trigger)
     }
 
     fn check_route(&self, route: &IrqRoute) -> Result<()> {
-        target(&route.source, self.its).map(|_| ())
+        irqfd_target(&route.source, self.its).map(|_| ())
     }
 }
 
@@ -197,22 +223,15 @@ impl IrqChip for AcrnIrqChip {
         self.check_route(&route)?;
         let gsi = route.gsi;
         self.routes.lock().insert(gsi, route.source);
-        self.apply_route(gsi)
+        self.repoint_events_of(gsi)
     }
 
     fn set_irq_routes(&self, routes: &[IrqRoute]) -> Result<()> {
         for route in routes {
             self.check_route(route)?;
         }
-        let gsis: Vec<u32> = {
-            let mut table = self.routes.lock();
-            let mut gsis: Vec<u32> = table.keys().copied().collect();
-            *table = routes.iter().map(|r| (r.gsi, r.source)).collect();
-            gsis.extend(table.keys().copied());
-            gsis
-        };
-        for gsi in gsis {
-            self.apply_route(gsi)?;
+        for gsi in self.replace_routes(routes) {
+            self.repoint_events_of(gsi)?;
         }
         Ok(())
     }
@@ -259,21 +278,25 @@ impl IrqChip for AcrnIrqChip {
     }
 
     /// Every device is on the buses: hands the VM their ranges, which
-    /// nebula is to trap when it starts (spec E9a.2). There is no port I/O
-    /// on arm64; a second call is refused.
+    /// nebula is to trap when it starts (spec E9a.2), and the MMIO bus, for
+    /// doorbell writes. There is no port I/O on arm64; a second call is
+    /// refused.
     fn finalize_devices(
         self: Arc<Self>,
         _resources: &mut resources::SystemAllocator,
         io_bus: &Bus,
         mmio_bus: &Bus,
     ) -> Result<()> {
-        self.vm.set_served_mmio(
-            io_bus.ranges().len(),
-            mmio_bus.ranges().into_iter().map(|r| Range {
-                base: r.base,
-                size: r.len,
-            }),
-        )
+        // acrn refuses port I/O ranges, which an arm64 VM has none of.
+        let pio_range_count = io_bus.ranges().len();
+        let mmio_ranges = acrn_ranges(mmio_bus.ranges());
+        self.vm.set_served_mmio(pio_range_count, mmio_ranges)?;
+        // Doorbell writes no ioeventfd took reach their device through the
+        // bus (spec E16.7).
+        let doorbell_bus = mmio_bus.clone();
+        let write_to_bus: AsyncWriter = Box::new(move |addr, data| doorbell_bus.write(addr, data));
+        self.vm.set_async_writer(write_to_bus);
+        Ok(())
     }
 
     fn process_delayed_irq_events(&self) -> Result<()> {
@@ -313,7 +336,7 @@ mod tests {
     fn gsis_route_to_spis_and_msis_to_its_events() {
         let its = Some(0x4000_0000);
         assert_eq!(
-            target(
+            irqfd_target(
                 &IrqSource::Irqchip {
                     chip: IrqSourceChip::Gic,
                     pin: 0,
@@ -333,11 +356,11 @@ mod tests {
             data: 3,
             pci_address,
         };
-        assert_eq!(target(&msi(0x4001_0040), its).unwrap(), (0x10, 3));
+        assert_eq!(irqfd_target(&msi(0x4001_0040), its).unwrap(), (0x10, 3));
         // Not the ITS doorbell, or no ITS: refused.
-        assert!(target(&msi(0x4001_0000), its).is_err());
-        assert!(target(&msi(0x4001_0040), None).is_err());
-        assert!(target(
+        assert!(irqfd_target(&msi(0x4001_0000), its).is_err());
+        assert!(irqfd_target(&msi(0x4001_0040), None).is_err());
+        assert!(irqfd_target(
             &IrqSource::Irqchip {
                 chip: IrqSourceChip::Ioapic,
                 pin: 0,

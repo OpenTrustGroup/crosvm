@@ -74,10 +74,7 @@ impl VmAArch64 for AcrnVm {
     }
 
     fn create_fdt(&self, fdt: &mut Fdt, _phandles: &BTreeMap<&str, u32>) -> cros_fdt::Result<()> {
-        // nebula serves PSCI on SMC only: override the conduit create_psci_node chose.
-        fdt.root_mut()
-            .subnode_mut("psci")?
-            .set_prop("method", "smc")
+        super::use_smc_for_psci(fdt)
     }
 
     /// Hands nebula the VM's configuration and the ranges to trap, then

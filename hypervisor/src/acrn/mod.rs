@@ -29,12 +29,22 @@
 //! Every request is served through `acrn_core::ioreq::serve` and its slot
 //! writes are stored through `SlotWrites::for_each`, the functions the
 //! checks of acrn_core cover.
+//!
+//! Queue notifies are doorbells (spec E6, E16): every virtio-pci device's
+//! notification page is a bell trap from before the start, and
+//! `register_ioevent` only assigns an HSM ioeventfd for the notify
+//! register (`unregister_ioevent` only deassigns it). nebula's
+//! trap-bell threads pass a write there to the HSM through a sideband slot,
+//! which the HSM completes itself and hands to the ioeventfd, or, if none
+//! takes it, queues for the drainer thread, which writes it to the bus. The
+//! device model never touches a sideband slot.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 mod acrn_sys;
 mod hsm;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -45,7 +55,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -54,6 +66,7 @@ use anyhow::Context;
 use base::error;
 use base::info;
 use base::warn;
+use base::Killable;
 use base::AsRawDescriptor;
 use base::Error;
 use base::Event;
@@ -81,7 +94,13 @@ pub use crate::acrn_core::vm_config::VmConfig;
 pub use crate::acrn_core::vm_config::Vmem;
 use crate::acrn_core::fdt;
 use crate::acrn_core::fdt::Gic;
+use crate::acrn_core::ioevent;
+use crate::acrn_core::ioevent::Bell;
 use crate::acrn_core::ioreq;
+use crate::acrn_core::ioreq::AsyncBatch;
+use crate::acrn_core::ioreq::AsyncDrop;
+use crate::acrn_core::ioreq::AsyncWrite;
+use crate::acrn_core::ioreq::BatchCount;
 use crate::acrn_core::ioreq::MmioRequest;
 use crate::acrn_core::ioreq::Slot;
 use crate::acrn_core::ioreq::SlotWrites;
@@ -107,6 +126,7 @@ use crate::IoEventAddress;
 use crate::IoParams;
 use crate::MemCacheType;
 use crate::MemSlot;
+use crate::PciBar;
 use crate::Vcpu;
 use crate::VcpuExit;
 use crate::VcpuSignalHandle;
@@ -442,6 +462,10 @@ impl SlotState {
             stopped: false,
         }
     }
+
+    fn any_busy(&self) -> bool {
+        self.busy.iter().any(|b| *b)
+    }
 }
 
 /// What the VM, the demultiplexer and the vCPUs share.
@@ -453,6 +477,110 @@ struct Shared {
     state: Mutex<SlotState>,
     // Signalled on every change of `state`.
     state_changed: Condvar,
+    // The doorbell pages: bell traps nebula's trap-bell threads serve, whose
+    // writes reach this process through the HSM's ioeventfds or its
+    // asynchronous list (spec E6, E16), keyed by page.
+    bells: Mutex<BTreeMap<u64, BellPage>>,
+}
+
+/// A doorbell page and the queue notify addresses registered on it.
+#[derive(Default)]
+struct BellPage {
+    // Notify address -> the event its HSM ioeventfd signals.
+    ioevents: BTreeMap<u64, Event>,
+}
+
+/// What a drainer writes a doorbell write to: crosvm's MMIO bus, which
+/// the irqchip hands over (`AcrnVm::set_async_writer`). True if a device
+/// took the write.
+pub type AsyncWriter = Box<dyn Fn(u64, &[u8]) -> bool + Send + Sync>;
+
+// The thread that drains the HSM's list of doorbell writes no ioeventfd
+// took (ACRN_IOCTL_ASYNC_IOREQS) and its stop flag.
+struct Drainer {
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+/// How often a drainer the HSM did not wake is signalled again.
+const DRAINER_SIGNAL_INTERVAL: Duration = Duration::from_millis(10);
+
+impl Drainer {
+    fn ask_to_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    // Signals the drainer until it is done, then joins it: a signal makes
+    // the HSM answer an empty batch, and the drainer sees its stop flag.
+    fn join(self) {
+        while !self.done.load(Ordering::Acquire) {
+            if let Err(e) = self.handle.kill(drainer_signal()) {
+                error!("acrn: signalling the doorbell drainer: {}", e);
+                break;
+            }
+            thread::sleep(DRAINER_SIGNAL_INTERVAL);
+        }
+        if self.handle.join().is_err() {
+            error!("acrn: the doorbell drainer panicked");
+        }
+    }
+}
+
+/// What one wait in ACRN_IOCTL_ASYNC_IOREQS ended with.
+enum BatchWait {
+    Batch(acrn_async_ioreqs),
+    /// A signal interrupted the wait.
+    Interrupted,
+    /// The HSM no longer serves the VM (ENODEV), or failed.
+    Ended,
+}
+
+/// Makes the device tree's PSCI conduit SMC, overriding the one arch's
+/// create_psci_node chose: nebula serves PSCI on SMC only (spec E10.9).
+/// `VmAArch64::create_fdt` calls it; it is built on every host so that a
+/// host test checks it.
+#[cfg(any(test, target_arch = "aarch64"))]
+fn use_smc_for_psci(fdt: &mut cros_fdt::Fdt) -> cros_fdt::Result<()> {
+    let psci = fdt.root_mut().subnode_mut("psci")?;
+    psci.set_prop("method", "smc")
+}
+
+/// The doorbell page that holds `address`.
+fn bell_page_of(address: u64) -> u64 {
+    address & !(ioevent::BELL_PAGE - 1)
+}
+
+// Passes one decoded item of a doorbell batch on to the bus, or says why
+// it was dropped.
+fn write_doorbell_item(item: &std::result::Result<AsyncWrite, AsyncDrop>, write: &AsyncWriter) {
+    match item {
+        Ok(doorbell_write) => {
+            let AsyncWrite {
+                address,
+                data,
+                size,
+            } = doorbell_write;
+            // Not through an ioeventfd: wider than 4 bytes, or off the
+            // start of a notify register.
+            info!("acrn: doorbell write {:#x}+{} drained", address, size);
+            if !write(*address, &data[..*size]) {
+                warn!("acrn: doorbell write at {:#x}: no device", address);
+            }
+        }
+        Err(AsyncDrop::Access { address, size }) => {
+            warn!("acrn: doorbell write {:#x}+{} dropped", address, size)
+        }
+        Err(AsyncDrop::NotABell { address }) => {
+            warn!("acrn: write at {:#x} is on no doorbell, dropped", address)
+        }
+    }
+}
+
+// The signal that interrupts the drainer's wait in the HSM: the HSM answers
+// an empty batch then, and the drainer sees its stop flag.
+fn drainer_signal() -> libc::c_int {
+    base::SIGRTMIN() + 1
 }
 
 impl Shared {
@@ -484,44 +612,124 @@ impl Shared {
         ret
     }
 
-    fn demux(&self, num_vcpus: usize) {
-        loop {
-            if let Err(e) = self.hsm.attach_ioreq_client() {
-                // A signal only interrupts the wait; any other error means
-                // the HSM no longer serves the VM, and the vCPUs are told.
-                if e.errno() == libc::EINTR {
-                    continue;
-                }
-                error!("acrn: ATTACH_IOREQ_CLIENT: {}", e);
+    /// Drains the HSM's list of doorbell writes that no ioeventfd took
+    /// (spec E16): blocks in ACRN_IOCTL_ASYNC_IOREQS, then writes each item
+    /// of a doorbell page crosvm registered to the bus, in the batch's
+    /// array order (E16.8), until `stop` is set (an empty batch: a signal)
+    /// or the VM is destroyed (ENODEV). Never touches an ioreq slot.
+    fn drain(&self, stop: &AtomicBool, write: &AsyncWriter) {
+        while !stop.load(Ordering::Acquire) {
+            match self.wait_for_batch() {
+                BatchWait::Batch(batch) => self.write_batch(&batch, write),
+                BatchWait::Interrupted => continue,
+                BatchWait::Ended => return,
+            }
+        }
+    }
+
+    fn wait_for_batch(&self) -> BatchWait {
+        let mut batch = acrn_async_ioreqs::default();
+        let Err(e) = self.hsm.async_ioreqs(&mut batch) else {
+            return BatchWait::Batch(batch);
+        };
+        match e.errno() {
+            libc::EINTR => BatchWait::Interrupted,
+            libc::ENODEV => {
+                info!("acrn: vm destroyed, no more doorbell writes");
+                BatchWait::Ended
+            }
+            _ => {
+                error!("acrn: ASYNC_IOREQS: {}", e);
+                BatchWait::Ended
+            }
+        }
+    }
+
+    // Writes each doorbell write of `batch` to the bus, in the batch's
+    // array order; a batch whose count is out of range is dropped whole.
+    fn write_batch(&self, batch: &acrn_async_ioreqs, write: &AsyncWriter) {
+        let items = match self.decode_batch(batch) {
+            Ok(items) => items,
+            Err(e) => {
+                error!("acrn: {}", e);
                 return;
             }
-            // The sideband slots are nebula's trap-bell threads': the HSM
-            // completes them itself and never hands one out, so they are
-            // never read here (spec E4.5).
+        };
+        for item in items.as_slice() {
+            write_doorbell_item(item, write);
+        }
+    }
+
+    fn decode_batch(
+        &self,
+        batch: &acrn_async_ioreqs,
+    ) -> std::result::Result<AsyncBatch, BatchCount> {
+        let bells = self.bells.lock().unwrap();
+        ioreq::decode_async(batch, |page| bells.contains_key(&page))
+    }
+
+    /// Hands each new request to its vCPU (spec E4) until the HSM no
+    /// longer serves the VM.
+    fn demux(&self) {
+        while self.wait_for_pending_request() {
             let mut state = self.state.lock().unwrap();
-            let hand = ioreq::scan(num_vcpus, &state.busy, |slot| {
-                self.ioreqs.processed(slot).load(Ordering::Acquire)
-            });
-            let handed = hand != 0;
-            for slot in 0..state.busy.len() {
-                if hand & (1 << slot) != 0 {
-                    state.busy[slot] = true;
-                    state.ready[slot] = true;
-                }
-            }
-            if handed {
+            if self.hand_out_requests(&mut state) {
                 self.state_changed.notify_all();
                 continue;
             }
             // Everything pending is with a vCPU already, and the HSM would
             // wake us again at once; wait for a completion instead.
-            if state.busy.iter().any(|b| *b) {
-                let seen = state.completions;
-                while state.completions == seen && state.busy.iter().any(|b| *b) {
-                    state = self.state_changed.wait(state).unwrap();
+            self.wait_for_a_completion(state);
+        }
+    }
+
+    // Waits in ATTACH_IOREQ_CLIENT until a request is pending (true) or
+    // the HSM no longer serves the VM (false). A signal only interrupts
+    // the wait.
+    fn wait_for_pending_request(&self) -> bool {
+        loop {
+            match self.hsm.attach_ioreq_client() {
+                Ok(()) => return true,
+                Err(e) if e.errno() == libc::EINTR => continue,
+                Err(e) => {
+                    error!("acrn: ATTACH_IOREQ_CLIENT: {}", e);
+                    return false;
                 }
             }
         }
+    }
+
+    // Marks every slot `ioreq::scan` hands out busy and ready for its
+    // vCPU; true if it handed out any. The sideband slots are nebula's
+    // trap-bell threads': the HSM completes them itself and never hands
+    // one out, so they are never read here (spec E4.5).
+    fn hand_out_requests(&self, state: &mut SlotState) -> bool {
+        let handed_slots = ioreq::scan(self.num_vcpus, &state.busy, |slot| {
+            self.ioreqs.processed(slot).load(Ordering::Acquire)
+        });
+        for slot in 0..state.busy.len() {
+            if handed_slots & (1 << slot) != 0 {
+                state.busy[slot] = true;
+                state.ready[slot] = true;
+            }
+        }
+        handed_slots != 0
+    }
+
+    // Waits until a request a vCPU holds is completed; at once if none is
+    // held.
+    fn wait_for_a_completion(&self, mut state: MutexGuard<'_, SlotState>) {
+        let seen = state.completions;
+        while state.completions == seen && state.any_busy() {
+            state = self.state_changed.wait(state).unwrap();
+        }
+    }
+
+    // Tells the vCPUs that no request comes any more, which would
+    // otherwise wait for one.
+    fn tell_vcpus_stopped(&self) {
+        self.state.lock().unwrap().stopped = true;
+        self.state_changed.notify_all();
     }
 }
 
@@ -538,6 +746,13 @@ pub struct AcrnVm {
     // The MMIO ranges on crosvm's bus, which the irqchip takes once every
     // device is on it (IrqChip::finalize_devices); trapped at the start.
     served: Mutex<Served>,
+    // The notification page of each virtio-pci device, as the PCI layer
+    // reports their BAR 0 (Vm::add_pci_bar); made bell traps before the
+    // start (spec E6, E10.6).
+    virtio_bell_pages: Mutex<Vec<u64>>,
+    // Where the drainer writes doorbell writes: crosvm's MMIO bus.
+    async_writer: Mutex<Option<AsyncWriter>>,
+    drainer: Mutex<Option<Drainer>>,
 }
 
 /// CREATE_VM for `num_vcpus` vCPUs whose ioreq slots are `ioreqs`,
@@ -590,12 +805,16 @@ impl AcrnVm {
                 num_vcpus,
                 state: Mutex::new(state),
                 state_changed: Condvar::new(),
+                bells: Mutex::new(BTreeMap::new()),
             }),
             vmid,
             num_vcpus,
             guest_mem,
             vgic: Mutex::new(None),
             served: Mutex::new(Served::default()),
+            virtio_bell_pages: Mutex::new(Vec::new()),
+            async_writer: Mutex::new(None),
+            drainer: Mutex::new(None),
         })
     }
 
@@ -622,6 +841,12 @@ impl AcrnVm {
             error!("acrn: {}", e);
             Error::new(EINVAL)
         })
+    }
+
+    /// Takes what the drainer writes doorbell writes to: crosvm's MMIO
+    /// bus. The irqchip hands it over with the bus's ranges.
+    pub fn set_async_writer(&self, writer: AsyncWriter) {
+        *self.async_writer.lock().unwrap() = Some(writer);
     }
 
     /// Has nebula raise `msi` -- (msi_addr, msi_data) as
@@ -666,35 +891,88 @@ impl AcrnVm {
     /// Asks nebula to trap `[base, base + size)` and forward the accesses to
     /// this process. nebula reads its traps once, when the VM starts.
     fn add_mmio_mapping(&self, base: u64, size: u64, trap_type: TrapType) -> Result<()> {
-        self.mmio_mapping(base, size, trap_type as u8)
-    }
-
-    fn mmio_mapping(&self, base: u64, size: u64, trap_type: u8) -> Result<()> {
         let mut mapping = acrn_mmio_mapping {
             base,
             size,
-            trap_type,
+            trap_type: trap_type as u8,
         };
         self.shared.hsm.add_mmio_mapping(&mut mapping)
     }
 
-    /// Creates the ioreq client, starts the thread that serves it, then
-    /// starts the VM (spec E10.6).
+    // Assigns an HSM ioeventfd for `evt`: MMIO, any data, `len` bytes at
+    // `addr`.
+    fn assign_ioeventfd(&self, evt: &Event, addr: u64, len: u32) -> Result<()> {
+        self.ioeventfd(evt, addr, len, 0)
+    }
+
+    // Deassigns the HSM ioeventfd `assign_ioeventfd` made.
+    fn deassign_ioeventfd(&self, evt: &Event, addr: u64, len: u32) -> Result<()> {
+        self.ioeventfd(evt, addr, len, ACRN_IOEVENTFD_FLAG_DEASSIGN)
+    }
+
+    fn ioeventfd(&self, evt: &Event, addr: u64, len: u32, flags: u32) -> Result<()> {
+        let mut ioeventfd = acrn_ioeventfd {
+            fd: evt.as_raw_descriptor() as u32,
+            flags,
+            addr,
+            len,
+            reserved: 0,
+            data: 0,
+        };
+        self.shared.hsm.ioeventfd(&mut ioeventfd)
+    }
+
+    /// Creates the ioreq client, starts the thread that serves it and the
+    /// drainer of doorbell writes, then starts the VM (spec E10.6, E16.3,
+    /// E16.10): the default client and the drainer exist before any bell
+    /// trap can.
     fn start(&self) -> Result<()> {
+        let writer = self.take_async_writer()?;
         self.shared.hsm.create_ioreq_client()?;
+        self.start_demux()?;
+        self.start_drainer(writer)?;
+        self.shared.hsm.start_vm()?;
+        Ok(())
+    }
+
+    fn take_async_writer(&self) -> Result<AsyncWriter> {
+        self.async_writer.lock().unwrap().take().ok_or_else(|| {
+            error!("acrn: no bus for doorbell writes: the VM needs an AcrnIrqChip");
+            Error::new(EINVAL)
+        })
+    }
+
+    // Starts the thread that serves the ioreq client; once it stops, it
+    // tells the vCPUs.
+    fn start_demux(&self) -> Result<()> {
         let shared = self.shared.clone();
-        let num_vcpus = self.num_vcpus;
         thread::Builder::new()
             .name("acrn_ioreq".into())
             .spawn(move || {
-                shared.demux(num_vcpus);
-                // Tell the vCPUs, which would otherwise wait for a request
-                // that never comes.
-                shared.state.lock().unwrap().stopped = true;
-                shared.state_changed.notify_all();
+                shared.demux();
+                shared.tell_vcpus_stopped();
             })
             .map_err(io_error)?;
-        self.shared.hsm.start_vm()?;
+        Ok(())
+    }
+
+    fn start_drainer(&self, writer: AsyncWriter) -> Result<()> {
+        extern "C" fn interrupt_wait(_: libc::c_int) {}
+        // SAFETY: the handler does nothing, which is async signal safe.
+        unsafe { base::register_rt_signal_handler(drainer_signal(), interrupt_wait) }?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let shared = self.shared.clone();
+        let thread_stop = stop.clone();
+        let thread_done = done.clone();
+        let handle = thread::Builder::new()
+            .name("acrn_async".into())
+            .spawn(move || {
+                shared.drain(&thread_stop, &writer);
+                thread_done.store(true, Ordering::Release);
+            })
+            .map_err(io_error)?;
+        *self.drainer.lock().unwrap() = Some(Drainer { stop, done, handle });
         Ok(())
     }
 
@@ -731,33 +1009,13 @@ impl AcrnVm {
         let vgic = self
             .vgic()
             .context("no vGIC placement: the VM needs an AcrnIrqChip")?;
-        let mut ram = Vec::new();
-        for region in self.guest_mem.regions() {
-            ram.push(Range {
-                base: region.guest_addr.offset(),
-                size: region.size as u64,
-            });
-            // What crosvm loaded there -- kernel, initramfs, devicetree --
-            // must be in memory when the UOS starts with its caches off.
-            clean(region.host_addr, region.size);
-        }
+        let ram = self.clean_ram(clean);
         let [main_ram] = ram.as_slice() else {
             bail!("{} RAM regions; nebula boots one", ram.len());
         };
-        let info = self.read_fdt(fdt_address, *main_ram)?;
-        // The vGIC nebula emulates is the one the guest is told of.
-        vgic::check(&info, &vgic, self.num_vcpus).map_err(|e| anyhow!("{}", e))?;
-
-        // Exactly the ranges on crosvm's bus (spec E9a), never memory, the
-        // vGIC, what nebula serves itself or past the IPA size.
-        let excluded = vgic::excluded(&ram, &vgic, self.num_vcpus, self.get_guest_phys_addr_bits());
-        let traps = {
-            let served = self.served.lock().unwrap();
-            let ranges = served.ranges().map_err(|e| anyhow!("{}", e))?;
-            traps::trap_set(ranges, &excluded)
-                .map_err(|e| anyhow!("deriving the MMIO traps: {}", e))?
-        };
-
+        self.check_devicetree(fdt_address, *main_ram, &vgic)?;
+        let bell_pages = self.virtio_bell_pages.lock().unwrap().clone();
+        let sync_traps = self.sync_traps(&ram, &vgic, &bell_pages)?;
         // Physically contiguous pool memory, where the guest-physical address
         // is the host-physical one.
         let config = VmConfig::boot(
@@ -769,14 +1027,98 @@ impl AcrnVm {
             vgic,
         );
         self.set_vm_config(&config).context("SET_VM_CONFIG")?;
-        for t in &traps {
-            self.add_mmio_mapping(t.base, t.size, TrapType::MmioSync)
-                .with_context(|| format!("ADD_MMIO_MAPPING {:#x}+{:#x}", t.base, t.size))?;
-            info!("acrn: trapping {:#x}+{:#x}", t.base, t.size);
-        }
+        self.trap_synchronously(&sync_traps)?;
+        self.make_bells(&bell_pages)?;
         self.start().context("starting the VM")?;
         info!("acrn: started vm {}", self.vmid);
         Ok(())
+    }
+
+    // The guest-physical range of every RAM region, each cleaned with
+    // `clean` on the way: what crosvm loaded there -- kernel, initramfs,
+    // devicetree -- must be in memory when the UOS starts with its caches
+    // off.
+    fn clean_ram(&self, clean: &dyn Fn(usize, usize)) -> Vec<Range> {
+        let mut ram = Vec::new();
+        for region in self.guest_mem.regions() {
+            ram.push(Range {
+                base: region.guest_addr.offset(),
+                size: region.size as u64,
+            });
+            clean(region.host_addr, region.size);
+        }
+        ram
+    }
+
+    // The vGIC nebula emulates must be the one the devicetree crosvm wrote
+    // at `fdt_address` tells the guest of.
+    fn check_devicetree(
+        &self,
+        fdt_address: GuestAddress,
+        main_ram: Range,
+        vgic: &Vgic,
+    ) -> anyhow::Result<()> {
+        let gic = self.read_fdt(fdt_address, main_ram)?;
+        vgic::check(&gic, vgic, self.num_vcpus).map_err(|e| anyhow!("{}", e))
+    }
+
+    // What nebula is to trap synchronously: exactly the ranges on crosvm's
+    // bus (spec E9a), never memory, the vGIC, what nebula serves itself or
+    // past the IPA size, and no bell page: those are bell traps (E6.4).
+    fn sync_traps(
+        &self,
+        ram: &[Range],
+        vgic: &Vgic,
+        bell_pages: &[u64],
+    ) -> anyhow::Result<Vec<Range>> {
+        let mut excluded =
+            vgic::excluded(ram, vgic, self.num_vcpus, self.get_guest_phys_addr_bits());
+        excluded.extend(bell_pages.iter().map(|&page| Range {
+            base: page,
+            size: ioevent::BELL_PAGE,
+        }));
+        let served = self.served.lock().unwrap();
+        let ranges = served.ranges().map_err(|e| anyhow!("{}", e))?;
+        let sync_ranges = ioevent::without_bell_pages(ranges, bell_pages);
+        traps::trap_set(&sync_ranges, &excluded)
+            .map_err(|e| anyhow!("deriving the MMIO traps: {}", e))
+    }
+
+    fn trap_synchronously(&self, sync_traps: &[Range]) -> anyhow::Result<()> {
+        for trap in sync_traps {
+            self.add_mmio_mapping(trap.base, trap.size, TrapType::MmioSync)
+                .with_context(|| format!("ADD_MMIO_MAPPING {:#x}+{:#x}", trap.base, trap.size))?;
+            info!("acrn: trapping {:#x}+{:#x}", trap.base, trap.size);
+        }
+        Ok(())
+    }
+
+    // Makes each of `bell_pages` a bell trap and a doorbell page of the VM,
+    // with no ioeventfd yet (spec E6, E10.6), before the VM starts: a
+    // virtio queue notify is never a synchronous trap, so no synchronous
+    // request can reach an HSM ioeventfd assigned later (E6.4), and one
+    // made before the device's ioeventfd reaches it through the drainer.
+    fn make_bells(&self, bell_pages: &[u64]) -> anyhow::Result<()> {
+        let mut bells = self.shared.bells.lock().unwrap();
+        for &page in bell_pages {
+            self.add_mmio_mapping(page, ioevent::BELL_PAGE, TrapType::MmioBell)
+                .with_context(|| format!("ADD_MMIO_MAPPING doorbell {:#x}", page))?;
+            bells.insert(page, BellPage::default());
+            info!("acrn: doorbell page {:#x}", page);
+        }
+        Ok(())
+    }
+
+    // The doorbell an ioevent at `addr` would be (spec E6.1-3), as the
+    // ranges on crosvm's bus place the virtio-pci notification pages.
+    fn bell_for(&self, addr: IoEventAddress, datamatch: Datamatch) -> Result<Bell> {
+        let served = self.served.lock().unwrap();
+        let ranges = served.ranges().unwrap_or(&[]);
+        let multiplier = ioevent::CROSVM_NOTIFY_OFF_MULTIPLIER;
+        ioevent::registrable(addr, datamatch, ranges, multiplier).map_err(|e| {
+            error!("acrn: {}", e);
+            Error::new(ENOTSUP)
+        })
     }
 
     fn create_acrn_vcpu(&self, id: usize) -> Result<AcrnVcpu> {
@@ -788,6 +1130,25 @@ impl AcrnVm {
             shared: self.shared.clone(),
             immediate_exit: Arc::new(AtomicBool::new(false)),
         })
+    }
+}
+
+impl Drop for AcrnVm {
+    /// Destroys the VM in the HSM, which ends the demultiplexer's and the
+    /// drainer's waits there, then joins the drainer before the HSM is
+    /// closed (spec E16.11). Should the HSM not wake it, a signal does: the
+    /// HSM then answers an empty batch and the drainer sees its stop flag.
+    fn drop(&mut self) {
+        let drainer = self.drainer.lock().unwrap().take();
+        if let Some(drainer) = &drainer {
+            drainer.ask_to_stop();
+        }
+        if let Err(e) = self.shared.hsm.destroy_vm() {
+            error!("acrn: DESTROY_VM: {}", e);
+        }
+        if let Some(drainer) = drainer {
+            drainer.join();
+        }
     }
 }
 
@@ -885,35 +1246,88 @@ impl Vm for AcrnVm {
         Err(Error::new(ENOTSUP))
     }
 
+    /// Has the queue notify register at `addr`, on a virtio-pci device's
+    /// notification page, signal `evt` (spec E6): an HSM ioeventfd of 4
+    /// bytes at `addr`. The page has been a bell trap since before the
+    /// start, so from then on a guest write of at most 4 bytes there
+    /// signals `evt` without a synchronous ioreq; a wider one reaches the
+    /// device through the drainer. No trap changes. Refused, with no state
+    /// left, for what `ioevent::registrable` refuses, for an address on no
+    /// doorbell page, and for an address registered already.
     fn register_ioevent(
         &self,
-        _evt: Event,
+        evt: Event,
         addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
-        if datamatch != Datamatch::AnyLength || !matches!(addr, IoEventAddress::Mmio(_)) {
-            error!("acrn: ioevents are MMIO with Datamatch::AnyLength only");
+        let bell = self.bell_for(addr, datamatch)?;
+        let mut bells = self.shared.bells.lock().unwrap();
+        let Some(bell_page) = bells.get_mut(&bell.page) else {
+            error!("acrn: {:#x} is on no doorbell page", bell.addr);
             return Err(Error::new(ENOTSUP));
+        };
+        if bell_page.ioevents.contains_key(&bell.addr) {
+            return Err(Error::new(libc::EEXIST));
         }
-        // Nothing to register yet: the notify write is trapped with the
-        // rest of the device and reaches it through the bus, where
-        // virtio-pci's notification fallback signals the queue event.
+        self.assign_ioeventfd(&evt, bell.addr, bell.len)
+            .inspect_err(|e| error!("acrn: IOEVENTFD {:#x}: {}", bell.addr, e))?;
+        bell_page.ioevents.insert(bell.addr, evt);
+        info!("acrn: doorbell {:#x}", bell.addr);
         Ok(())
     }
 
+    /// Undoes `register_ioevent` (spec E6.7): deassigns the HSM ioeventfd.
+    /// The page stays a bell trap: a later write there reaches the device
+    /// through the drainer.
     fn unregister_ioevent(
         &self,
-        _evt: Event,
-        _addr: IoEventAddress,
+        evt: Event,
+        addr: IoEventAddress,
         datamatch: Datamatch,
     ) -> Result<()> {
+        let IoEventAddress::Mmio(addr) = addr else {
+            return Err(Error::new(ENOTSUP));
+        };
         if datamatch != Datamatch::AnyLength {
             return Err(Error::new(ENOTSUP));
         }
+        let mut bells = self.shared.bells.lock().unwrap();
+        let bell_page = bells
+            .get_mut(&bell_page_of(addr))
+            .ok_or(Error::new(libc::ENOENT))?;
+        if bell_page.ioevents.get(&addr) != Some(&evt) {
+            return Err(Error::new(libc::ENOENT));
+        }
+        self.deassign_ioeventfd(&evt, addr, ioevent::HSM_IOEVENTFD_LEN)?;
+        bell_page.ioevents.remove(&addr);
+        info!("acrn: doorbell {:#x} removed", addr);
         Ok(())
     }
 
     fn handle_io_events(&self, _addr: IoEventAddress, _data: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Takes the BAR 0 of each virtio-pci device, whose notification page
+    /// becomes a bell trap before the VM starts (spec E6, E10.6); every
+    /// other BAR is only served, as the bus's ranges say. Refused if such a
+    /// BAR 0 does not hold that page.
+    fn add_pci_bar(&self, bar: PciBar) -> Result<()> {
+        if !ioevent::holds_virtio_notifications(bar.vendor_id, bar.device_id, bar.index) {
+            return Ok(());
+        }
+        let bar0 = Range {
+            base: bar.address,
+            size: bar.size,
+        };
+        let Some(page) = ioevent::bell_page(bar0) else {
+            error!(
+                "acrn: virtio-pci BAR 0 {:#x}+{:#x} holds no notification page",
+                bar0.base, bar0.size
+            );
+            return Err(Error::new(EINVAL));
+        };
+        self.virtio_bell_pages.lock().unwrap().push(page);
         Ok(())
     }
 
@@ -974,6 +1388,32 @@ pub struct AcrnVcpu {
     immediate_exit: Arc<AtomicBool>,
 }
 
+impl AcrnVcpu {
+    fn log_failure(&self, request: &MmioRequest, status: i32) {
+        if let MmioRequest::Unsupported(why) = request {
+            warn!("acrn: vcpu {} ioreq not served: {:?}", self.id, why);
+        } else if status != ioreq::ZX_OK {
+            warn!("acrn: vcpu {} {:x?} failed", self.id, request);
+        }
+    }
+
+    // A doorbell page is a bell trap: no synchronous ioreq may come from
+    // it (spec E6.4, E16.12).
+    fn warn_if_on_a_doorbell_page(&self, request: &MmioRequest) {
+        let (MmioRequest::Read { address, .. } | MmioRequest::Write { address, .. }) = *request
+        else {
+            return;
+        };
+        let page = bell_page_of(address);
+        if self.shared.bells.lock().unwrap().contains_key(&page) {
+            warn!(
+                "acrn: synchronous {:x?} on doorbell page {:#x}",
+                request, page
+            );
+        }
+    }
+}
+
 impl Vcpu for AcrnVcpu {
     fn run(&self) -> Result<VcpuExit> {
         let mut state = self.shared.state.lock().unwrap();
@@ -1025,11 +1465,8 @@ impl Vcpu for AcrnVcpu {
         }
         // One copy of the slot, served once (spec E5.1-4).
         let (request, status, writes) = ioreq::serve(&self.shared.ioreqs.slot(slot), handle_fn);
-        if let MmioRequest::Unsupported(why) = request {
-            warn!("acrn: vcpu {} ioreq not served: {:?}", slot, why);
-        } else if status != ioreq::ZX_OK {
-            warn!("acrn: vcpu {} {:x?} failed", slot, request);
-        }
+        self.log_failure(&request, status);
+        self.warn_if_on_a_doorbell_page(&request);
         self.shared.complete(slot, &writes)
     }
 
