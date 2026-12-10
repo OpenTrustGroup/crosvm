@@ -15,9 +15,12 @@
 use std::mem::offset_of;
 use std::mem::size_of;
 
+use super::bindings::acrn_async_ioreq_item;
+use super::bindings::acrn_async_ioreqs;
 use super::bindings::acrn_io_request;
 use super::bindings::acrn_io_request__bindgen_ty_1;
 use super::bindings::acrn_mmio_request;
+use super::bindings::ACRN_ASYNC_IOREQ_MAX;
 use super::bindings::ACRN_IOREQ_DIR_READ;
 use super::bindings::ACRN_IOREQ_DIR_WRITE;
 use super::bindings::ACRN_IOREQ_STATE_COMPLETE;
@@ -430,6 +433,108 @@ pub fn notify_vcpu(slot: usize, num_vcpus: usize) -> Option<u32> {
     }
 }
 
+/// The most items one ACRN_IOCTL_ASYNC_IOREQS batch holds.
+pub const ASYNC_BATCH_MAX: usize = 8;
+
+/// The granule of a doorbell (bell) trap: a page.
+pub const BELL_PAGE: u64 = 0x1000;
+
+const _: () = assert!(ACRN_ASYNC_IOREQ_MAX as usize == ASYNC_BATCH_MAX);
+
+/// A doorbell write the HSM took from a sideband slot, to pass on to the
+/// device: `data[..size]` at `address`; `data[size..]` is zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsyncWrite {
+    pub address: u64,
+    pub data: [u8; MMIO_MAX],
+    pub size: usize,
+}
+
+/// Why an item of a batch is dropped (there is no status to answer: the
+/// HSM completed its slot already).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncDrop {
+    /// A size other than 1, 2, 4 or 8, or a last byte past 2^64 - 1.
+    Access { address: u64, size: u64 },
+    /// Not in a page crosvm registered as a doorbell.
+    NotABell { address: u64 },
+}
+
+/// Why a whole batch is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchCount(pub i32);
+
+impl std::fmt::Display for BatchCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "async ioreq batch count {} is not 0 to {ASYNC_BATCH_MAX}", self.0)
+    }
+}
+
+/// The items of one batch, in the batch's array order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsyncBatch {
+    items: [Result<AsyncWrite, AsyncDrop>; ASYNC_BATCH_MAX],
+    len: usize,
+}
+
+impl AsyncBatch {
+    /// The items, in the batch's array order.
+    pub fn as_slice(&self) -> &[Result<AsyncWrite, AsyncDrop>] {
+        &self.items[..self.len]
+    }
+}
+
+/// Decodes one ACRN_IOCTL_ASYNC_IOREQS batch (spec E16.4-8, C11): refused
+/// whole if its count is not 0 to 8, and no item past the count is read;
+/// each item is dropped if its size is not 1, 2, 4 or 8 or it runs past
+/// 2^64 - 1, or if `is_bell_page` says the page holding its address is not
+/// a doorbell crosvm registered; otherwise it is a write of the low `size`
+/// bytes of its value (little-endian), the rest of which may be stale.
+/// Result i is item i: the batch's array order, which the HSM makes
+/// newest first, is kept, as nbl_vmm dispatches it (spec E16.8). Nothing
+/// depends on that order for correctness: only queue notify registers
+/// live on a doorbell page, and notifies commute.
+pub fn decode_async(
+    batch: &acrn_async_ioreqs,
+    is_bell_page: impl Fn(u64) -> bool,
+) -> Result<AsyncBatch, BatchCount> {
+    let count = batch.count;
+    if count < 0 || count as usize > ASYNC_BATCH_MAX {
+        return Err(BatchCount(count));
+    }
+    let len = count as usize;
+    // The entries past `len` are never read.
+    let unused = Err(AsyncDrop::NotABell { address: 0 });
+    let mut items = [unused; ASYNC_BATCH_MAX];
+    for (decoded, item) in items.iter_mut().zip(batch.items[..len].iter()) {
+        *decoded = decode_async_item(item, &is_bell_page);
+    }
+    Ok(AsyncBatch { items, len })
+}
+
+// One item of a batch: a write of the low `size` bytes of its value, or
+// why it is dropped (spec E16.5-6).
+fn decode_async_item(
+    item: &acrn_async_ioreq_item,
+    is_bell_page: impl Fn(u64) -> bool,
+) -> Result<AsyncWrite, AsyncDrop> {
+    let (address, size) = (item.address, item.size);
+    if !size_ok(size) || !end_ok(address, size) {
+        return Err(AsyncDrop::Access { address, size });
+    }
+    let page = address & !(BELL_PAGE - 1);
+    if !is_bell_page(page) {
+        return Err(AsyncDrop::NotABell { address });
+    }
+    // 1, 2, 4 or 8.
+    let size = size as usize;
+    Ok(AsyncWrite {
+        address,
+        data: low_bytes(item.value, size),
+        size,
+    })
+}
+
 /// Why a vCPU count is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VcpuError {
@@ -629,6 +734,98 @@ mod tests {
                 assert!((vcpu as usize) < num_vcpus && (vcpu as usize) < MAX_VCPUS);
             }
         }
+    }
+
+    // A batch of (address, value, size) items, in that array order.
+    fn batch(items: &[(u64, u64, u64)]) -> acrn_async_ioreqs {
+        let mut ioreqs = acrn_async_ioreqs {
+            count: items.len() as i32,
+            ..Default::default()
+        };
+        for (i, &(address, value, size)) in items.iter().enumerate() {
+            ioreqs.items[i].address = address;
+            ioreqs.items[i].value = value;
+            ioreqs.items[i].size = size;
+        }
+        ioreqs
+    }
+
+    #[test]
+    fn decodes_a_batch_in_array_order() {
+        let is_bell_page = |page: u64| page == 0x200_3000;
+        // Spec E16.8: result i is item i, whatever order the HSM put the
+        // items in (it puts the newest first); nothing is reversed.
+        let ioreqs = batch(&[
+            (0x200_3004, 0xffff_ffff_0000_0001, 4),
+            (0x200_3000, 0x11, 2),
+        ]);
+        assert_eq!(
+            decode_async(&ioreqs, is_bell_page).unwrap().as_slice(),
+            &[
+                // The bytes above the size are stale and never passed on.
+                Ok(AsyncWrite {
+                    address: 0x200_3004,
+                    data: [1, 0, 0, 0, 0, 0, 0, 0],
+                    size: 4
+                }),
+                Ok(AsyncWrite {
+                    address: 0x200_3000,
+                    data: [0x11, 0, 0, 0, 0, 0, 0, 0],
+                    size: 2
+                }),
+            ]
+        );
+        let empty = batch(&[]);
+        assert_eq!(decode_async(&empty, is_bell_page).unwrap().as_slice(), &[]);
+    }
+
+    #[test]
+    fn drops_bad_items_and_refuses_a_bad_count() {
+        let is_bell_page = |page: u64| page == 0x200_3000;
+        let ioreqs = batch(&[
+            (0x200_3000, 0, 3),
+            (0x200_4000, 0, 4),
+            (u64::MAX, 0, 2),
+            (0x200_3ffc, 7, 4),
+        ]);
+        assert_eq!(
+            decode_async(&ioreqs, is_bell_page).unwrap().as_slice(),
+            &[
+                Err(AsyncDrop::Access {
+                    address: 0x200_3000,
+                    size: 3
+                }),
+                Err(AsyncDrop::NotABell {
+                    address: 0x200_4000
+                }),
+                Err(AsyncDrop::Access {
+                    address: u64::MAX,
+                    size: 2
+                }),
+                Ok(AsyncWrite {
+                    address: 0x200_3ffc,
+                    data: [7, 0, 0, 0, 0, 0, 0, 0],
+                    size: 4
+                }),
+            ]
+        );
+        for count in [-1, 9, i32::MIN, i32::MAX] {
+            let mut ioreqs = batch(&[]);
+            ioreqs.count = count;
+            assert_eq!(decode_async(&ioreqs, is_bell_page), Err(BatchCount(count)));
+        }
+        // No item past the count is looked at.
+        let mut ioreqs = batch(&[(0x200_3000, 1, 1)]);
+        ioreqs.items[1].address = 0x200_3000;
+        ioreqs.items[1].size = 1;
+        let mut seen = Vec::new();
+        let seen_cell = std::cell::RefCell::new(&mut seen);
+        decode_async(&ioreqs, |page| {
+            seen_cell.borrow_mut().push(page);
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, [0x200_3000]);
     }
 
     #[test]
@@ -895,7 +1092,7 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    //! Kani proofs of the spec's E2, E3, E4 and E5 properties
+    //! Kani proofs of the spec's E2, E3, E4, E5 and E16 properties
     //! (design/acrn-spec-draft.md), written by the prover, not by the
     //! implementer. Every expected value is worked out here from the spec
     //! and from the HSM's uapi/acrn.h, in u128 where a sum could wrap,
@@ -906,13 +1103,19 @@ mod kani_proofs {
     use std::ops::Range;
 
     use super::complete;
+    use super::decode_async;
     use super::decode_mmio;
     use super::notify_vcpu;
     use super::scan;
     use super::serve;
     use super::Answer;
+    use super::AsyncDrop;
+    use super::AsyncWrite;
+    use super::BatchCount;
     use super::MmioRequest;
     use super::SlotWrites;
+    use crate::acrn_core::bindings::acrn_async_ioreq_item;
+    use crate::acrn_core::bindings::acrn_async_ioreqs;
     use crate::IoOperation;
     use crate::IoParams;
 
@@ -962,6 +1165,10 @@ mod kani_proofs {
     // nebula's sideband slots start at 12 (spec E1.4, N1): vCPU slots are
     // 0..12.
     const VCPU_SLOTS: usize = 12;
+    // ACRN_ASYNC_IOREQ_MAX (acrn.h): the items of one batch.
+    const BATCH_MAX: usize = 8;
+    // A bell page is a 4 KiB page (E16.6): its address has these bits 0.
+    const PAGE_OFFSET_MASK: u64 = 0xfff;
     // The kinds of Answer any_answer picks from.
     const ANSWER_KINDS: u8 = 3;
 
@@ -1405,8 +1612,140 @@ mod kani_proofs {
         } else {
             assert!(got.is_none(), "E5.5: no notify for any other slot");
         }
-        if let Some(v) = got {
-            assert!((v as usize) < VCPU_SLOTS, "E5.5: never a sideband slot");
+        if let Some(vcpu) = got {
+            assert!((vcpu as usize) < VCPU_SLOTS, "E5.5: never a sideband slot");
         }
+    }
+
+    fn any_item() -> acrn_async_ioreq_item {
+        acrn_async_ioreq_item {
+            address: kani::any(),
+            value: kani::any(),
+            size: kani::any(),
+        }
+    }
+
+    fn any_batch() -> acrn_async_ioreqs {
+        let mut batch = acrn_async_ioreqs {
+            count: kani::any(),
+            ..Default::default()
+        };
+        for item in batch.items.iter_mut() {
+            *item = any_item();
+        }
+        batch
+    }
+
+    fn any_page() -> u64 {
+        let page: u64 = kani::any();
+        kani::assume(page & PAGE_OFFSET_MASK == 0);
+        page
+    }
+
+    fn count_in_range(count: i32) -> bool {
+        (0..=BATCH_MAX as i32).contains(&count)
+    }
+
+    /// E16.4-6, E16.8: any batch with a count outside 0..=8 is refused
+    /// whole; otherwise there is one result per item, and result k is
+    /// item k (the batch's array order, which the HSM makes newest first,
+    /// kept as nbl_vmm dispatches it: no reversal); an item passes only if
+    /// its size is 1, 2, 4 or 8, its last byte lies at or below 2^64 - 1
+    /// and the page holding it is a registered bell page (asked about by
+    /// its page address), and then carries its address, size and exactly
+    /// the low `size` bytes of its value; a dropped item names why. Bell
+    /// pages: any two pages.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn proof_decode_async_any_batch() {
+        let batch = any_batch();
+        let bell_pages = [any_page(), any_page()];
+        let is_bell_page = |page: u64| {
+            assert!(page & PAGE_OFFSET_MASK == 0, "E16.6: asks about a page");
+            bell_pages.contains(&page)
+        };
+        let got = decode_async(&batch, is_bell_page);
+        let count = batch.count;
+        if !count_in_range(count) {
+            assert!(got == Err(BatchCount(count)), "E16.4: refused whole");
+            return;
+        }
+        let decoded = got.expect("E16.4: a count of 0 to 8 is decoded");
+        let results = decoded.as_slice();
+        assert!(
+            results.len() as i64 == count as i64,
+            "E16.4: one result per item"
+        );
+        // Result k at a fixed index (a symbolic index of the slice costs the
+        // solver more): k < count, so every result is read.
+        for k in 0..BATCH_MAX {
+            if k as i32 >= count {
+                continue;
+            }
+            check_async_result(results[k], &batch.items[k], &bell_pages);
+        }
+    }
+
+    // E16.5, E16.8: `write` carries item's address, size and exactly the
+    // low `size` bytes of its value.
+    fn check_async_write(write: &AsyncWrite, item: &acrn_async_ioreq_item) {
+        let size = item.size as u128;
+        assert!(write.address == item.address, "E16.8: result k is item k");
+        assert!(write.size as u128 == size, "E16.5");
+        for i in 0..U64_BYTES {
+            let expected = low_byte(item.value as u128, size, i);
+            assert!(write.data[i] == expected, "E16.5");
+        }
+    }
+
+    // E16.5-6, E16.6a, E16.8: `result` is what `item` decodes to.
+    fn check_async_result(
+        result: Result<AsyncWrite, AsyncDrop>,
+        item: &acrn_async_ioreq_item,
+        bell_pages: &[u64],
+    ) {
+        let size = item.size as u128;
+        let access_ok = is_served_size(size) && last_byte_in_space(item.address as u128, size);
+        let page = item.address & !PAGE_OFFSET_MASK;
+        let on_a_bell = bell_pages.contains(&page);
+        match result {
+            Ok(write) => {
+                assert!(access_ok, "E16.5");
+                assert!(on_a_bell, "E16.6");
+                check_async_write(&write, item);
+            }
+            Err(AsyncDrop::Access {
+                address,
+                size: dropped_size,
+            }) => {
+                assert!(!access_ok, "E16.5: dropped for its access only if bad");
+                let same_item = address == item.address && dropped_size == item.size;
+                assert!(same_item, "E16.8: result k is item k");
+            }
+            Err(AsyncDrop::NotABell { address }) => {
+                assert!(!on_a_bell, "E16.6: dropped as no bell only if none");
+                assert!(address == item.address, "E16.8: result k is item k");
+            }
+        }
+    }
+
+    /// E16.4: no item past `count` is read: two batches that differ only
+    /// there decode alike.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn proof_decode_async_ignores_items_past_count() {
+        let batch = any_batch();
+        kani::assume(count_in_range(batch.count));
+        let mut other_batch = batch;
+        for k in 0..BATCH_MAX {
+            if k as i32 >= batch.count {
+                other_batch.items[k] = any_item();
+            }
+        }
+        let bell_page: u64 = kani::any();
+        let is_bell_page = |page: u64| page == bell_page;
+        let decoded = decode_async(&batch, is_bell_page);
+        let other_decoded = decode_async(&other_batch, is_bell_page);
+        assert!(decoded == other_decoded, "E16.4");
     }
 }

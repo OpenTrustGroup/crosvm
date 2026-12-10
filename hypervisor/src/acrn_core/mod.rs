@@ -16,6 +16,7 @@
 #[path = "../acrn/acrn_sys/bindings.rs"]
 pub mod bindings;
 pub mod fdt;
+pub mod ioevent;
 pub mod ioreq;
 pub mod irq;
 pub mod layout;

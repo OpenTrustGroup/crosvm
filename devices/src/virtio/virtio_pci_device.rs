@@ -1546,6 +1546,33 @@ impl SharedMemoryMapper for VmRequester {
 
 #[cfg(test)]
 mod tests {
+    // OTG: nebula's acrn backend makes each queue's notify register a
+    // doorbell with values of its own (hypervisor::acrn_core::ioevent,
+    // spec E6.2, E6.3, E6.8): a length-4 ioeventfd per queue, at the
+    // notification region, a page of its own at BAR 0 + 0x3000 of a device
+    // it knows by its virtio PCI ID, as the PCI layer reports its BARs
+    // (Vm::add_pci_bar). A change here must change them too.
+    #[test]
+    fn acrn_doorbells_match_the_notification_region() {
+        use hypervisor::acrn_core::ioevent;
+
+        assert_eq!(
+            super::NOTIFY_OFF_MULTIPLIER,
+            ioevent::CROSVM_NOTIFY_OFF_MULTIPLIER
+        );
+        assert_eq!(super::NOTIFY_OFF_MULTIPLIER, ioevent::HSM_IOEVENTFD_LEN);
+        assert_eq!(
+            super::NOTIFICATION_BAR_OFFSET,
+            ioevent::VIRTIO_PCI_NOTIFICATION_OFFSET
+        );
+        assert_eq!(super::NOTIFICATION_SIZE, ioevent::BELL_PAGE);
+        assert_eq!(super::NOTIFICATION_BAR_OFFSET % ioevent::BELL_PAGE, 0);
+        // acrn takes the BAR 0 of each device with a virtio PCI ID as the
+        // one holding its notifications (ioevent::holds_virtio_notifications).
+        assert_eq!(super::VIRTIO_PCI_VENDOR_ID, ioevent::VIRTIO_PCI_VENDOR_ID);
+        assert!(ioevent::VIRTIO_PCI_MODERN_DEVICE_IDS.contains(&super::VIRTIO_PCI_DEVICE_ID_BASE));
+        assert_eq!(super::CAPABILITIES_BAR_NUM, ioevent::VIRTIO_PCI_CAPABILITIES_BAR);
+    }
 
     #[cfg(feature = "pci-hotplug")]
     #[test]
