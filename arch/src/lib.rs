@@ -61,6 +61,7 @@ use gdbstub::arch::Arch;
 pub use hypervisor::CpuConfigArch;
 pub use hypervisor::HypervisorArch;
 use hypervisor::MemCacheType;
+use hypervisor::PciBar;
 pub use hypervisor::VcpuArch;
 pub use hypervisor::VcpuInitArch;
 use hypervisor::Vm;
@@ -87,6 +88,7 @@ use thiserror::Error;
 use uuid::Uuid;
 use vm_control::BatControl;
 use vm_control::BatteryType;
+use vm_control::DeviceId;
 use vm_control::PmResource;
 use vm_memory::GuestAddress;
 use vm_memory::GuestMemory;
@@ -773,6 +775,9 @@ pub trait GdbOps {
 #[sorted]
 #[derive(Error, Debug)]
 pub enum DeviceRegistrationError {
+    /// OTG: the hypervisor refused a PCI BAR (Vm::add_pci_bar).
+    #[error("the hypervisor refused a PCI BAR: {0}")]
+    AddPciBar(base::Error),
     /// No more MMIO space available.
     #[error("no more addresses are available")]
     AddrsExhausted,
@@ -1086,6 +1091,37 @@ pub fn assign_pci_addresses(
     Ok(())
 }
 
+// OTG: tells `vm` where each BAR of `device` lies (Vm::add_pci_bar), for
+// a hypervisor that traps only what it is told before the VM starts.
+fn add_pci_bars<D: PciDevice>(vm: &dyn Vm, device: &D) -> Result<(), DeviceRegistrationError> {
+    // The six BARs of a PCI type 0 header; the expansion ROM is no BAR.
+    const BAR_COUNT: usize = 6;
+    const DEVICE_ID_SHIFT: u32 = 16;
+
+    let DeviceId::PciDeviceId(pci_id) = device.device_id() else {
+        return Ok(());
+    };
+    // The PCI ID register: the vendor ID below the device ID.
+    let pci_id_register = u32::from(pci_id);
+    let vendor_id = pci_id_register as u16;
+    let device_id = (pci_id_register >> DEVICE_ID_SHIFT) as u16;
+    for index in 0..BAR_COUNT {
+        let Some(bar) = device.get_bar_configuration(index) else {
+            continue;
+        };
+        let pci_bar = PciBar {
+            vendor_id,
+            device_id,
+            index,
+            address: bar.address(),
+            size: bar.size(),
+        };
+        vm.add_pci_bar(pci_bar)
+            .map_err(DeviceRegistrationError::AddPciBar)?;
+    }
+    Ok(())
+}
+
 /// Creates a root PCI device for use by this Vm.
 pub fn generate_pci_root(
     mut devices: Vec<(Box<dyn PciDevice>, Option<Minijail>)>,
@@ -1274,6 +1310,9 @@ pub fn generate_pci_root(
             }
         }
         let gpe_nr = device.set_gpe(resources);
+
+        // OTG: before the device may move into a jailed process.
+        add_pci_bars(vm, &device)?;
 
         #[cfg(any(target_os = "android", target_os = "linux"))]
         let arced_dev: Arc<Mutex<dyn BusDevice>> = if let Some(jail) = jail {

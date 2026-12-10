@@ -263,6 +263,16 @@ pub trait Vm: Send + Sync {
         datamatch: Datamatch,
     ) -> Result<()>;
 
+    /// OTG: tells the hypervisor where a PCI device's BAR lies, as the device
+    /// model laid it out, before the VM starts (`arch::generate_pci_root`
+    /// calls it for every BAR of every PCI device). A hypervisor that traps
+    /// every address it does not back with memory need not know: the
+    /// default does nothing. Nebula's acrn makes the notification page of
+    /// each virtio-pci device's BAR 0 a bell trap.
+    fn add_pci_bar(&self, _bar: PciBar) -> Result<()> {
+        Ok(())
+    }
+
     /// Trigger any matching registered io events based on an MMIO or PIO write at `addr`. The
     /// `data` slice represents the contents and length of the write, which is used to compare with
     /// the registered io events' Datamatch values. If the hypervisor does in-kernel IO event
@@ -459,6 +469,21 @@ pub trait Vcpu: std::any::Any + Send + Sync {
     /// capabilities. The caller must ensure that any pointers passed in the `args` array are
     /// allocated as the kernel expects, and that mutable pointers are owned.
     unsafe fn enable_raw_capability(&self, cap: u32, args: &[u64; 4]) -> Result<()>;
+}
+
+/// OTG: a BAR of a PCI device, for `Vm::add_pci_bar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciBar {
+    /// The device's PCI vendor ID.
+    pub vendor_id: u16,
+    /// The device's PCI device ID.
+    pub device_id: u16,
+    /// Which BAR of the device: 0 to 5.
+    pub index: usize,
+    /// The BAR's address, where crosvm's MMIO bus serves it.
+    pub address: u64,
+    /// The BAR's size in bytes.
+    pub size: u64,
 }
 
 /// An address either in programmable I/O space or in memory mapped I/O space.
