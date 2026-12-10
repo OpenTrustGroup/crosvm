@@ -6,12 +6,10 @@
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
-// OTG: nebula's ACRN-style hypervisor service module (Jira OT-278).
-#[cfg(all(
-    any(target_os = "android", target_os = "linux"),
-    target_arch = "aarch64",
-    feature = "acrn"
-))]
+// OTG: nebula's ACRN-style hypervisor service module (Jira OT-278). Only
+// its aarch64 part needs aarch64: the rest builds on any Linux host, for
+// its unit tests with a fake HSM.
+#[cfg(all(any(target_os = "android", target_os = "linux"), feature = "acrn"))]
 pub mod acrn;
 // OTG: acrn's pure logic, built on every host so that it can be
 // verified there (Kani, fuzzing, unit tests).

@@ -8,8 +8,8 @@
 //! to its guest memory pool (`/dev/guest_memory_pool`), as traits, in the
 //! way upstream puts its vhost-net and tap devices behind `NetT` and
 //! `TapT` (vhost/src/net.rs, net_util/src/sys/linux/tap.rs): the backend
-//! talks to the device through the trait, and `HsmDevice` and
-//! `PoolDevice` make the ioctls.
+//! talks to the device through the trait, `HsmDevice` and `PoolDevice`
+//! make the ioctls, and `super::fakes` answers them in unit tests.
 //!
 //! Each method is one ioctl of the HSM's uapi/acrn.h (or of the pool's
 //! driver), with the argument the ioctl takes: the backend decides every

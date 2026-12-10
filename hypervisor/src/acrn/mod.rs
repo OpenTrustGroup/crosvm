@@ -42,7 +42,10 @@
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 mod acrn_sys;
+pub mod fakes;
 mod hsm;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -303,6 +306,9 @@ impl Hypervisor for Acrn {
             // nebula starts the boot vCPU at the entry point with the
             // devicetree in x0, from the VM configuration init_arch gives it.
             HypervisorCap::HypervisorInitializedBootContext => true,
+            // Only for the host unit tests: the backend runs on aarch64.
+            #[cfg(target_arch = "x86_64")]
+            HypervisorCap::Xcrs | HypervisorCap::CalibratedTscLeafRequired => false,
         }
     }
 
@@ -735,6 +741,8 @@ impl Shared {
 
 /// A user VM created through the HSM.
 pub struct AcrnVm {
+    // Only aarch64's VmAArch64::get_hypervisor hands it out.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     hyp: Acrn,
     shared: Arc<Shared>,
     vmid: u16,
@@ -1000,6 +1008,7 @@ impl AcrnVm {
     /// nebula the VM's configuration and the ranges to trap, taken from
     /// crosvm's bus (`AcrnVm::set_served_mmio`), then starts the VM. nebula
     /// reads both once, when its vmm for the VM comes up.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     fn configure_and_start(
         &self,
         payload_entry_address: GuestAddress,
@@ -1121,6 +1130,8 @@ impl AcrnVm {
         })
     }
 
+    // Only aarch64's VmAArch64::create_vcpu (and the tests) make vCPUs.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     fn create_acrn_vcpu(&self, id: usize) -> Result<AcrnVcpu> {
         if id >= self.num_vcpus {
             return Err(Error::new(EINVAL));
@@ -1169,6 +1180,7 @@ impl Vm for AcrnVm {
 
     fn check_capability(&self, c: VmCap) -> bool {
         match c {
+            #[cfg(target_arch = "aarch64")]
             VmCap::ArmPmuV3 => false,
             VmCap::DirtyLog => false,
             VmCap::PvClock => false,
@@ -1176,9 +1188,15 @@ impl Vm for AcrnVm {
             VmCap::EarlyInitCpuid => false,
             VmCap::ReadOnlyMemoryRegion => false,
             VmCap::MemNoncoherentDma => false,
+            #[cfg(target_arch = "aarch64")]
             VmCap::Mte => false,
+            #[cfg(target_arch = "aarch64")]
             VmCap::Sve => false,
+            #[cfg(target_arch = "aarch64")]
             VmCap::NestedVirt => false,
+            // Only for the host unit tests: the backend runs on aarch64.
+            #[cfg(target_arch = "x86_64")]
+            VmCap::BusLockDetect => false,
         }
     }
 
